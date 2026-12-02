@@ -1,0 +1,244 @@
+package com.devcli.rag;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * 代码索引管理器：负责将代码库分块、向量化并持久化到 VectorStore
+ */
+public class CodeIndex {
+    private static final Logger log = LoggerFactory.getLogger(CodeIndex.class);
+    private final EmbeddingClient embeddingClient;
+    private final CodeChunker chunker;
+    private final ProgressListener progressListener;
+
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(String message);
+
+        static ProgressListener noop() {
+            return message -> {
+            };
+        }
+    }
+
+    public CodeIndex() {
+        this(new EmbeddingClient(), ProgressListener.noop());
+    }
+
+    public CodeIndex(EmbeddingClient embeddingClient) {
+        this(embeddingClient, ProgressListener.noop());
+    }
+
+    public CodeIndex(ProgressListener progressListener) {
+        this(new EmbeddingClient(), progressListener);
+    }
+
+    public CodeIndex(EmbeddingClient embeddingClient, ProgressListener progressListener) {
+        this.embeddingClient = embeddingClient;
+        this.chunker = new CodeChunker();
+        this.progressListener = progressListener == null ? ProgressListener.noop() : progressListener;
+    }
+
+    /**
+     * 索引指定路径的代码库
+     *
+     * @param projectPath 项目根目录
+     * @return 索引统计信息
+     */
+    public IndexResult index(String projectPath) {
+        Path root = Paths.get(projectPath).toAbsolutePath().normalize();
+        if (!Files.exists(root)) {
+            String message = "路径不存在: " + projectPath;
+            emit("❌ " + message);
+            return new IndexResult(0, 0, message);
+        }
+
+        emit("🔍 开始索引: " + root);
+        IndexEpoch indexEpoch = IndexEpoch.next();
+        emit("🧭 IndexEpoch: " + indexEpoch.value());
+
+        List<Path> projectFiles = new ArrayList<>();
+        collectFiles(root, projectFiles);
+        CodeAnalyzer projectAnalyzer = new CodeAnalyzer(root);
+
+        try (VectorStore store = new VectorStore(root.toString())) {
+            List<Path> pendingDirtyFiles = store.pendingDirtyFiles();
+            boolean incremental = !IndexEpoch.none().value().equals(store.currentIndexEpoch())
+                    && !pendingDirtyFiles.isEmpty()
+                    && store.canReuseActiveChunks();
+            List<Path> filesToIndex = incremental
+                    ? pendingDirtyFiles.stream()
+                    .filter(Files::isRegularFile)
+                    .filter(CodeIndexPathPolicy::isIndexableFile)
+                    .toList()
+                    : List.copyOf(projectFiles);
+            List<String> dirtyFiles = (incremental ? pendingDirtyFiles : projectFiles).stream()
+                    .map(Path::toString)
+                    .toList();
+            VectorStore.ShadowIndexMode mode = incremental
+                    ? VectorStore.ShadowIndexMode.INCREMENTAL
+                    : VectorStore.ShadowIndexMode.FULL;
+
+            emit("📁 发现 " + filesToIndex.size() + " 个文件待索引（"
+                    + (incremental ? "增量" : "全量") + "构建，"
+                    + projectFiles.size() + " 个文件校验关系图）");
+
+            try (VectorStore.ShadowIndexSession shadow = store.beginShadowIndex(
+                    indexEpoch.value(), dirtyFiles, mode)) {
+                List<VectorStore.CodeChunkEntry> entries = new ArrayList<>();
+                int processed = 0;
+                int total = filesToIndex.size();
+
+                for (Path file : filesToIndex) {
+                    processed++;
+                    if (processed % 10 == 0 || processed == total) {
+                        emit(String.format("   代码块进度: %d/%d (%s)",
+                                processed, total, file.getFileName()));
+                    }
+
+                    try {
+                        List<CodeChunk> chunks = chunker.chunkFile(file);
+                        addChunkEmbeddings(file, chunks, entries);
+                    } catch (Exception e) {
+                        String message = "   ⚠️ 索引失败: " + file + " - " + e.getMessage();
+                        emit(message);
+                        log.warn("code index failed for file {}", file, e);
+                    }
+                }
+
+                List<CodeRelation> allRelations = new ArrayList<>();
+                for (Path file : projectFiles) {
+                    if (!file.toString().endsWith(".java")) continue;
+                    try {
+                        allRelations.addAll(projectAnalyzer.analyzeFile(file));
+                    } catch (Exception e) {
+                        String message = "   ⚠️ 关系分析失败: " + file + " - " + e.getMessage();
+                        emit(message);
+                        log.warn("code relation analysis failed for file {}", file, e);
+                    }
+                }
+
+                shadow.stageChunks(entries);
+                shadow.stageRelations(allRelations);
+                shadow.validate();
+                if (!shadow.promote()) {
+                    String error = "影子索引构建期间 active epoch 或 generation 已变化，候选提升被拒绝";
+                    emit("❌ " + error);
+                    return new IndexResult(0, 0, error);
+                }
+
+                VectorStore.IndexStats stats = store.getStats();
+                int invalidationCount = store.getRecentInvalidations(1000).stream()
+                        .filter(invalidation -> indexEpoch.value().equals(invalidation.newIndexEpoch()))
+                        .toList()
+                        .size();
+                String buildKind = incremental ? "增量" : "全量";
+                String msg = String.format("索引完成（影子%s）：%d 个代码块，%d 条关系，%d 条失效事件，indexEpoch=%s",
+                        buildKind, stats.chunkCount(), stats.relationCount(), invalidationCount,
+                        indexEpoch.value());
+                emit("✅ " + msg);
+                return new IndexResult(stats.chunkCount(), stats.relationCount(), msg);
+            }
+        } catch (Exception e) {
+            String error = "影子索引构建失败，活跃索引保持不变: " + e.getMessage();
+            emit("❌ " + error);
+            log.warn("shadow code index build failed for root {}", root, e);
+            return new IndexResult(0, 0, error);
+        }
+    }
+
+    private void emit(String message) {
+        progressListener.onProgress(message);
+    }
+
+    private void addChunkEmbeddings(Path file,
+                                    List<CodeChunk> chunks,
+                                    List<VectorStore.CodeChunkEntry> entries) throws IOException {
+        if (chunks.isEmpty()) {
+            return;
+        }
+        try {
+            List<String> embeddingTexts = chunks.stream()
+                    .map(CodeChunk::toEmbeddingText)
+                    .toList();
+            List<float[]> embeddings = embeddingClient.embedAll(embeddingTexts);
+            if (embeddings.size() != chunks.size()) {
+                throw new IOException("批量 embedding 数量不匹配: chunks="
+                        + chunks.size() + ", embeddings=" + embeddings.size());
+            }
+            for (int i = 0; i < chunks.size(); i++) {
+                entries.add(new VectorStore.CodeChunkEntry(chunks.get(i), embeddings.get(i)));
+            }
+        } catch (Exception e) {
+            String message = "   ⚠️ 批量 embedding 失败，降级逐条处理: " + file + " - " + e.getMessage();
+            emit(message);
+            log.warn("batch embedding failed for file {}, falling back to single chunks", file, e);
+            addChunkEmbeddingsOneByOne(file, chunks, entries);
+        }
+    }
+
+    private void addChunkEmbeddingsOneByOne(Path file,
+                                            List<CodeChunk> chunks,
+                                            List<VectorStore.CodeChunkEntry> entries) throws IOException {
+        boolean hasSuccess = false;
+        IOException lastFailure = null;
+        for (CodeChunk chunk : chunks) {
+            try {
+                float[] embedding = embeddingClient.embed(chunk.toEmbeddingText());
+                entries.add(new VectorStore.CodeChunkEntry(chunk, embedding));
+                hasSuccess = true;
+            } catch (IOException e) {
+                lastFailure = e;
+                String message = "   ⚠️ 跳过 embedding 失败的代码块: " + file + " - " + e.getMessage();
+                emit(message);
+                log.warn("single chunk embedding failed for file {}", file, e);
+            }
+        }
+        if (!hasSuccess && lastFailure != null) {
+            throw lastFailure;
+        }
+    }
+
+    /**
+     * 收集需要索引的文件（排除常见非代码目录）
+     */
+    private void collectFiles(Path root, List<Path> files) {
+        try {
+            Files.walkFileTree(root, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    if (CodeIndexPathPolicy.isExcludedDirectory(dir)) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    if (CodeIndexPathPolicy.isIndexableFile(file)) {
+                        files.add(file);
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (IOException e) {
+            String message = "遍历文件失败: " + e.getMessage();
+            emit("❌ " + message);
+            log.warn("code index file traversal failed for root {}", root, e);
+        }
+    }
+
+    public record IndexResult(int chunkCount, int relationCount, String message) {}
+}

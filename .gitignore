@@ -1,0 +1,66 @@
+# 环境变量文件（包含敏感信息）
+.env
+.devcli/
+
+# 编译输出
+target/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# AI 工具本地配置（settings / plans / memory，个人本地，不提交）
+.claude/
+.workbuddy-ai/
+
+# 日志、测试数据与运行时临时目录
+*.log
+.pytest_cache/
+__pycache__/
+*.pyc
+Log/
+Temp/
+/Test/
+/Data/
+/logs/
+/*.devcli-solo-gate*.json
+/*.devcli-delegate-gate*.json
+
+# 本地测试源码、评测工具、样本及实验记录
+/src/test/
+/benchmarks/
+/src/main/java/com/devcli/rag/CodeRagBenchmark.java
+/Config/protocol-regression-baseline.json
+/Config/public-benchmarks.json
+/Config/swebench-harness.Dockerfile
+/test-openai-cache.sh
+/scripts/*swebench*.ps1
+/scripts/*swebench*.py
+/scripts/swe-bench-*.ps1
+/scripts/*paired*.py
+/scripts/run-paired-context.ps1
+/scripts/memory-bm25-control.py
+/scripts/score-ruler-subset.py
+/docs/benchmark-*-run-*.md
+/docs/benchmark-runbook.md
+/docs/agent-evals.md
+/docs/permission-classifier-evals.md
+/docs/inline-tui-manual-tests.md
+/docs/phase-21-image-input-manual-test.md
+/docs/superpowers/plans/
+/TODO.md
+
+# 操作系统
+.DS_Store
+Thumbs.db
+
+# 第三方参考项目（仅本地阅读，不纳入 DevCLI 仓库）
+cc/
+live/
+.ace-tool/
+learn-agent/
+
+# 检索工具索引目录
+.codegraph/
