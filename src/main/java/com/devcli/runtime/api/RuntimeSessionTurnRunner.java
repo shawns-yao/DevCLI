@@ -156,8 +156,8 @@ public final class RuntimeSessionTurnRunner implements TurnRunner, AutoCloseable
         RuntimeThreadStore.ContextView view = store.contextView(threadId);
         PreferenceObservations.bind(session.agent(), store, threadId, projectPath);
         session.agent().restoreConversation(view.conversationEvents(), view.messages());
-        view.userInputs().forEach(session.agent()::recordUserIntent);
-        if (view.trustedIntentIncomplete()) session.agent().markTrustedIntentIncomplete();
+        session.agent().restoreTrustedTask(view.userInputs(), view.trustedIntentIncomplete(),
+                view.trustedIntentProjectScope());
         AgentTurnInbox.Snapshot queued = store.queueSnapshot(threadId);
         queued.steering().forEach(item -> session.inbox().enqueueSteering(item.text()));
         queued.followUp().forEach(item -> session.inbox().enqueueFollowUp(item.text()));

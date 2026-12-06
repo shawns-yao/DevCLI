@@ -883,7 +883,7 @@ final class CliApplication {
                             event -> reactAgent.getRunEventSink().emit(event),
                             ui);
                     runTask = () -> {
-                        reactAgent.recordUserIntent(submittedInput);
+                        reactAgent.beginTrustedTask(submittedInput);
                         return reactToolRegistry.runWithTaskGrant(grantForTurn,
                                 () -> orchestrationTaskRunner.run(activeClient, taskInput));
                     };

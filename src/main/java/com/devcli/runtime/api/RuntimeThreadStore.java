@@ -88,6 +88,7 @@ public class RuntimeThreadStore implements RunStore {
             List<String> userInputs,
             List<RunEvent> conversationEvents,
             boolean trustedIntentIncomplete,
+            String trustedIntentProjectScope,
             long lastCompletedEventId,
             Optional<RuntimeCheckpoint> checkpoint) {
         public ContextView {
@@ -668,18 +669,7 @@ public class RuntimeThreadStore implements RunStore {
 
     public synchronized ContextView contextView(String threadId) {
         Optional<RuntimeCheckpoint> checkpoint = latestCheckpoint(threadId);
-        long coveredThrough = checkpoint.map(RuntimeCheckpoint::coveredThroughEventId).orElse(0L);
-        List<RuntimeEvent> visible = events(threadId, 0);
-        var context = ConversationReplay.context(visible, checkpoint.map(RuntimeCheckpoint::messages).orElse(List.of()), coveredThrough);
-        long lastCompletedEventId = visible.stream().filter(event -> "turn.completed".equals(event.type()))
-                .mapToLong(RuntimeEvent::id).max().orElse(0L);
-        return new ContextView(
-                context,
-                ConversationReplay.userInputs(visible),
-                ConversationReplay.journalEvents(visible),
-                !context.isEmpty() && !ConversationReplay.hasCompleteUserInputs(visible),
-                lastCompletedEventId,
-                checkpoint);
+        return ConversationReplay.view(events(threadId, 0), checkpoint);
     }
 
     public synchronized SessionProjection sessionProjection(String threadId) {

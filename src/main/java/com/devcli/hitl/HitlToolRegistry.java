@@ -86,7 +86,7 @@ public class HitlToolRegistry extends ToolRegistry {
      * <p>返回文本必须由 {@link TrustedIntentContext} 过滤并中和。</p>
      */
     private volatile java.util.function.Supplier<String> trustedIntentContext =
-            () -> TrustedIntentContext.render(java.util.List.of());
+            TrustedIntentContext::empty;
     /** 审批判定所需的路径能力：策略边界解析 + 项目相对键。 */
     private final ApprovalGate.PathScope approvalPathScope = new ApprovalPaths(this);
 
@@ -166,19 +166,23 @@ public class HitlToolRegistry extends ToolRegistry {
      * <p>不装配时分类器收到空历史，也就是「没有任何用户意图证据」，判定会更偏阻止——
      * 这与「缺一个判定来源只能收紧」的取向一致，不会因为漏接线而静默放宽。</p>
      *
-     * <p>装配方必须传经 {@link TrustedIntentContext#render} 处理的文本。</p>
+     * <p>装配方必须传经 {@link TrustedIntentContext#render()} 处理的文本。</p>
      */
     public HitlToolRegistry withTrustedIntentContext(java.util.function.Supplier<String> context) {
         this.trustedIntentContext = context == null
-                ? () -> TrustedIntentContext.render(java.util.List.of())
+                ? TrustedIntentContext::empty
                 : context;
         return this;
     }
 
     /** 后台子任务只使用派发时的可信意图，后续用户回合不会扩大其授权。 */
     public void freezeTrustedIntentContext() {
-        String snapshot = trustedIntentContext.get();
-        trustedIntentContext = () -> snapshot;
+        try {
+            String snapshot = trustedIntentContext.get();
+            trustedIntentContext = () -> snapshot;
+        } catch (TrustedIntentContext.IncompleteContextException unavailable) {
+            trustedIntentContext = () -> { throw unavailable; };
+        }
     }
 
     private HitlToolRegistry(HitlHandler hitlHandler, ReentrantLock approvalLock) {
@@ -599,8 +603,7 @@ public class HitlToolRegistry extends ToolRegistry {
                 .inheritProjectPermissions(this)
                 .withPermissionRules(permissionRules)
                 .withPermissionClassifier(permissionClassifier)
-                // fork 属于同一个会话，历史来源与根注册表相同：不传递会让 fork 内的分类器
-                // 看不到任何用户意图，同一动作在主注册表被放行、在 fork 里被阻止。
+                // 同步 fork 共享本任务的用户原文，后台 fork 在派发时冻结。
                 .withTrustedIntentContext(trustedIntentContext);
     }
 

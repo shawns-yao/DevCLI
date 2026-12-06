@@ -5,6 +5,7 @@ import com.devcli.concurrent.CancellationContext;
 import com.devcli.concurrent.RunContext;
 import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
+import com.devcli.hitl.TrustedIntentContext;
 import com.devcli.llm.LlmClient;
 import com.devcli.runtime.RunCoordinator;
 import java.nio.file.Path;
@@ -51,7 +52,8 @@ public final class ConversationTurnRecorder {
         agent.setOriginalHistorySupplier(() -> store.originalConversationMessages(threadId));
         agent.setCompactionSourceCursorSupplier(() -> store.compactionSourceCursor(threadId));
         try (var recording = agent.recordConversation()) {
-            journal.emit(new RunEvent.TurnStarted(input));
+            String projectScope = TrustedIntentContext.projectScope(agent.getToolRegistry().contextProjectRoot());
+            journal.emit(new RunEvent.TurnStarted(input, projectScope));
             if (!"react".equals(mode)) {
                 if (!"compact".equals(mode)) agent.appendConversationMessage(LlmClient.Message.user(modelInput));
             }

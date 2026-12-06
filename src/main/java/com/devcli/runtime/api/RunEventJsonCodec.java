@@ -46,6 +46,7 @@ public final class RunEventJsonCodec {
             payload.put("thread_id", created.threadId());
         } else if (event instanceof RunEvent.TurnStarted started) {
             payload.put("input", started.input());
+            if (!started.projectScope().isBlank()) payload.put("project_scope", started.projectScope());
         } else if (event instanceof RunEvent.ReasoningDelta reasoning) {
             payload.put("content", reasoning.content());
         } else if (event instanceof RunEvent.MessageDelta message) {

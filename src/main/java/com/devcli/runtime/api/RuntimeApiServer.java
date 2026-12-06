@@ -346,7 +346,9 @@ public class RuntimeApiServer implements AutoCloseable {
         TurnRunner.TurnResult runResult;
         String failure = null;
         try {
-            events.emit(new RunEvent.TurnStarted(input));
+            String projectScope = runner instanceof RuntimeSessionTurnRunner
+                    ? com.devcli.hitl.TrustedIntentContext.projectScope(active.context().projectPath()) : "";
+            events.emit(new RunEvent.TurnStarted(input, projectScope));
             runResult = runner.run(threadId, input, events, active.context().budgetLimits());
             if (runResult == null) {
                 runResult = TurnRunner.TurnResult.completed("");

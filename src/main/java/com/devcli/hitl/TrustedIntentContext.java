@@ -1,84 +1,89 @@
 package com.devcli.hitl;
 
-import com.devcli.llm.LlmClient;
-
-import java.util.ArrayList;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 
-/**
- * 为权限分类器提取可信意图上下文。
- *
- * <p>只保留当前会话中的真实用户消息，以及 Assistant 已经发起的结构化工具调用。Assistant 自述、
- * 工具结果、系统注入、插件内容和委派报告都不是用户授权证据，直接排除。</p>
- */
+/** 当前任务的用户原文。模型消息窗口与压缩投影不参与授权。 */
 public final class TrustedIntentContext {
     static final String OPEN_TAG = "<intent_context>";
     static final String CLOSE_TAG = "</intent_context>";
 
     private static final int MAX_TOTAL_CHARS = 12_000;
-    private static final String EMPTY_NOTICE = "（本次会话尚无可信用户意图）";
+    private static final String USER_PREFIX = "User: ";
+    private static final String MISSING = "当前任务的用户原文无法完整恢复，请确认本次操作";
+    private static final String OVER_BUDGET = "当前任务的可信用户意图超过审批的 " + MAX_TOTAL_CHARS
+            + " 字符预算，请确认本次操作";
+    private final StringBuilder entries = new StringBuilder();
+    private String unavailable;
 
-    private TrustedIntentContext() {
+    public synchronized void begin(String input) {
+        if (!isContinuation(input)) {
+            reset();
+        } else if (entries.isEmpty() && unavailable == null) {
+            unavailable = MISSING;
+        }
+        append(input);
     }
 
-    public static String render(List<LlmClient.Message> history) {
-        List<String> entries = new ArrayList<>();
-        int used = 0;
-        if (history != null) {
-            for (LlmClient.Message message : history) {
-                String entry = entry(message);
-                if (entry == null) continue;
-                if (entry.length() + 1 > MAX_TOTAL_CHARS - used) {
-                    throw new IncompleteContextException("可信用户意图超过审批的 " + MAX_TOTAL_CHARS + " 字符预算，请确认本次操作");
-                }
-                entries.add(entry);
-                used += entry.length() + 1;
-            }
+    public synchronized void append(String original) {
+        if (unavailable != null || original == null || original.isBlank()) return;
+        String input = original.strip();
+        int remaining = MAX_TOTAL_CHARS - entries.length() - USER_PREFIX.length() - 1;
+        if (input.length() > remaining) {
+            unavailable = OVER_BUDGET;
+            return;
         }
-
-        StringBuilder result = new StringBuilder(OPEN_TAG).append('\n');
-        if (entries.isEmpty()) {
-            result.append(EMPTY_NOTICE).append('\n');
-        } else {
-            entries.forEach(entry -> result.append(entry).append('\n'));
+        String escaped = neutralize(input);
+        if (escaped.length() > remaining) {
+            unavailable = OVER_BUDGET;
+            return;
         }
-        return result.append(CLOSE_TAG).toString();
+        entries.append(USER_PREFIX).append(escaped).append('\n');
     }
 
-    private static String entry(LlmClient.Message message) {
-        if (message == null) {
-            return null;
+    public synchronized void restore(List<String> originals, boolean incomplete) {
+        reset();
+        if (incomplete) unavailable = MISSING;
+        else originals.forEach(this::append);
+    }
+
+    public synchronized void reset() {
+        entries.setLength(0);
+        unavailable = null;
+    }
+
+    public synchronized String render() {
+        if (unavailable != null) throw new IncompleteContextException(unavailable);
+        return entries.isEmpty() ? empty() : OPEN_TAG + "\n" + entries + CLOSE_TAG;
+    }
+
+    static String empty() {
+        return OPEN_TAG + "\n（当前任务尚无可信用户意图）\n" + CLOSE_TAG;
+    }
+
+    public static boolean isContinuation(String input) {
+        if (input == null) return false;
+        String text = input.strip();
+        return "继续".equals(text) || "继续上次".equals(text) || "continue".equalsIgnoreCase(text);
+    }
+
+    public static String projectScope(Path projectRoot) {
+        try {
+            byte[] path = projectRoot.toAbsolutePath().normalize().toString().getBytes(StandardCharsets.UTF_8);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(path));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA-256 不可用", impossible);
         }
-        LlmClient.MessageSource source = message.source();
-        if (source == LlmClient.MessageSource.USER
-                || source == LlmClient.MessageSource.STEERING
-                || source == LlmClient.MessageSource.FOLLOW_UP) {
-            String content = message.content();
-            return content == null || content.isBlank()
-                    ? null
-                    : "User: " + neutralize(content.strip());
-        }
-        if (source != LlmClient.MessageSource.ASSISTANT || message.toolCalls() == null) {
-            return null;
-        }
-        StringBuilder calls = new StringBuilder();
-        for (LlmClient.ToolCall call : message.toolCalls()) {
-            if (call == null || call.function() == null) {
-                continue;
-            }
-            if (!calls.isEmpty()) {
-                calls.append('\n');
-            }
-            String payload = call.function().name() + " " + call.function().arguments();
-            calls.append("ToolCall: ").append(neutralize(payload));
-        }
-        return calls.isEmpty() ? null : calls.toString();
     }
 
     /** 不允许将缺失约束的投影当作完整授权上下文。 */
     public static final class IncompleteContextException extends IllegalStateException {
         public IncompleteContextException() {
-            this("部分用户原文无法恢复，请确认本次操作");
+            this(MISSING);
         }
 
         private IncompleteContextException(String message) {

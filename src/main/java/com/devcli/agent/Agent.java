@@ -50,8 +50,8 @@ public class Agent implements AutoCloseable {
     private final ToolRegistry toolRegistry;
     private final boolean ownsToolRegistry;
     private com.devcli.event.ConversationJournal conversation;
-    private final List<LlmClient.Message> userIntentHistory = new ArrayList<>();
-    private boolean userIntentIncomplete;
+    private final com.devcli.hitl.TrustedIntentContext trustedIntent = new com.devcli.hitl.TrustedIntentContext();
+    private String trustedIntentProjectScope;
     private final MemoryManager memoryManager;
     private final ConversationHistoryCompactor historyCompactor;
     private final ContextReferenceGuard.ReferenceRegistry contextReferenceRegistry =
@@ -110,7 +110,7 @@ public class Agent implements AutoCloseable {
                 this::buildCompactBoundaryRuntimeState);
         AgentRuntimeSupport.bindMemory(this.toolRegistry, memoryManager);
         if (toolRegistry instanceof com.devcli.hitl.HitlToolRegistry approvals) {
-            approvals.withTrustedIntentContext(this::trustedIntentContext);
+            approvals.withTrustedIntentContext(trustedIntent::render);
         }
         conversation.add(LlmClient.Message.system(buildSystemPrompt()));
     }
@@ -152,23 +152,16 @@ public class Agent implements AutoCloseable {
         return conversation.messages();
     }
 
-    /** 仅接受宿主收到的用户原文；不从摘要、工具结果或历史投影恢复授权。 */
-    public synchronized void recordUserIntent(String input) {
-        if (input == null || input.isBlank()) return;
-        userIntentHistory.add(LlmClient.Message.user(input));
-        if (userIntentHistory.size() > 64) {
-            userIntentHistory.remove(0);
-            userIntentIncomplete = true;
-        }
+    public synchronized void beginTrustedTask(String originalInput) {
+        String scope = com.devcli.hitl.TrustedIntentContext.projectScope(toolRegistry.contextProjectRoot());
+        if (!scope.equals(trustedIntentProjectScope)) trustedIntent.reset();
+        trustedIntentProjectScope = scope;
+        trustedIntent.begin(originalInput);
     }
 
-    public synchronized String trustedIntentContext() {
-        if (userIntentIncomplete) throw new com.devcli.hitl.TrustedIntentContext.IncompleteContextException();
-        return com.devcli.hitl.TrustedIntentContext.render(userIntentHistory);
-    }
-
-    public synchronized void markTrustedIntentIncomplete() {
-        userIntentIncomplete = true;
+    public synchronized void restoreTrustedTask(List<String> originals, boolean incomplete, String projectScope) {
+        trustedIntentProjectScope = com.devcli.hitl.TrustedIntentContext.projectScope(toolRegistry.contextProjectRoot());
+        trustedIntent.restore(originals, incomplete || !trustedIntentProjectScope.equals(projectScope));
     }
 
     public void setExternalContextSupplier(Supplier<String> externalContextSupplier) {
@@ -310,7 +303,7 @@ public class Agent implements AutoCloseable {
 
     /** 用户原文与附件展开后的模型输入分别传入，附件不构成授权。 */
     public String run(String userInput, String modelInput, LlmClient.ToolChoice initialToolChoice) {
-        recordUserIntent(userInput);
+        beginTrustedTask(userInput);
         com.devcli.concurrent.CancellationToken inheritedToken = CancellationContext.current();
         activeCancellationToken.set(inheritedToken);
         memoryManager.beginTask(sessionTaskId);
@@ -434,7 +427,7 @@ public class Agent implements AutoCloseable {
                         for (AgentTurnInbox.Item message : messages) {
                             renderer().stream().println("> " + message.text());
                             memoryManager.addUserMessage(message.text());
-                            recordUserIntent(message.text());
+                            trustedIntent.append(message.text());
                         }
                         AgentTurnInbox.Snapshot snapshot = turnInbox.snapshot();
                         runEventSink.emit(new RunEvent.QueueUpdated(
@@ -657,10 +650,7 @@ public class Agent implements AutoCloseable {
         }
         LlmClient.Message systemMsg = conversation.get(0);
         conversation.reset(List.of(systemMsg));
-        synchronized (this) {
-            userIntentHistory.clear();
-            userIntentIncomplete = false;
-        }
+        trustedIntent.reset();
 
         // 清空当前会话工作记忆
         memoryManager.clearShortTerm();

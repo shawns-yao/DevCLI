@@ -83,9 +83,14 @@ public sealed interface RunEvent permits RunEvent.ThreadCreated, RunEvent.TurnSt
         }
     }
 
-    record TurnStarted(String input) implements RunEvent {
+    record TurnStarted(String input, String projectScope) implements RunEvent {
+        public TurnStarted(String input) {
+            this(input, "");
+        }
+
         public TurnStarted {
             input = text(input);
+            projectScope = text(projectScope);
         }
 
         @Override

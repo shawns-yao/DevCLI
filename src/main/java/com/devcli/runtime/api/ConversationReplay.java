@@ -1,6 +1,7 @@
 package com.devcli.runtime.api;
 
 import com.devcli.event.RunEvent;
+import com.devcli.hitl.TrustedIntentContext;
 import com.devcli.llm.LlmClient;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -11,12 +12,25 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** 从可见分支事件重建上下文或原始消息；不执行工具，也不修改日志。 */
 final class ConversationReplay {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private ConversationReplay() { }
+
+    static RuntimeThreadStore.ContextView view(List<RuntimeEvent> events,
+                                               Optional<RuntimeThreadStore.RuntimeCheckpoint> checkpoint) {
+        long coveredThrough = checkpoint.map(RuntimeThreadStore.RuntimeCheckpoint::coveredThroughEventId).orElse(0L);
+        List<LlmClient.Message> baseline = checkpoint.map(RuntimeThreadStore.RuntimeCheckpoint::messages).orElse(List.of());
+        var messages = context(events, baseline, coveredThrough);
+        var intent = taskIntent(events);
+        long lastCompletedEventId = events.stream().filter(event -> "turn.completed".equals(event.type()))
+                .mapToLong(RuntimeEvent::id).max().orElse(0L);
+        return new RuntimeThreadStore.ContextView(messages, intent.inputs(), journalEvents(events),
+                intent.incomplete(), intent.projectScope(), lastCompletedEventId, checkpoint);
+    }
 
     static List<LlmClient.Message> context(List<RuntimeEvent> events,
                                           List<LlmClient.Message> baseline, long after) {
@@ -52,10 +66,15 @@ final class ConversationReplay {
         return replay(events, List.of(), 0, true);
     }
 
-    static List<String> userInputs(List<RuntimeEvent> events) {
+    record TaskIntent(List<String> inputs, boolean incomplete, String projectScope) { }
+
+    /** 恢复最近已进入执行的任务及其原文；本次尚未进入执行的请求由 Agent 接收。 */
+    static TaskIntent taskIntent(List<RuntimeEvent> events) {
         List<String> inputs = new ArrayList<>();
         var enteredTurns = new HashSet<String>();
-        // Runtime 在装载会话之前记录 turn.started。首次进入 Agent 时才记录本轮意图。
+        var expectingStart = new HashSet<String>();
+        boolean missingInput = false;
+        String projectScope = null;
         for (int i = events.size() - 1; i >= 0; i--) {
             var event = events.get(i);
             switch (event.type()) {
@@ -63,55 +82,45 @@ final class ConversationReplay {
                 case "turn.started" -> {
                     JsonNode payload = data(event);
                     String id = payload.path("turn_id").asText();
-                    if (id.isBlank() || enteredTurns.remove(id)) inputs.add(payload.path("input").asText());
+                    if (!enteredTurns.remove(id)) continue;
+                    String input = payload.path("input").asText();
+                    boolean hasUserMessage = expectingStart.remove(id);
+                    if (!hasUserMessage && "/compact".equals(input.strip())) continue;
+                    String recordedScope = payload.path("project_scope").asText();
+                    if (projectScope == null) projectScope = recordedScope;
+                    if (recordedScope.isBlank() || !projectScope.equals(recordedScope)) {
+                        return new TaskIntent(List.of(), true, "");
+                    }
+                    if (id.isBlank() || input.isBlank()) {
+                        missingInput = true;
+                        continue;
+                    }
+                    inputs.add(input);
+                    if (!TrustedIntentContext.isContinuation(input)) {
+                        Collections.reverse(inputs);
+                        return new TaskIntent(List.copyOf(inputs), missingInput || !expectingStart.isEmpty(), projectScope);
+                    }
                 }
                 case "model.message" -> {
                     JsonNode payload = data(event);
                     JsonNode message = payload.path("message");
-                    switch (message.path("source").asText()) {
-                        case "USER" -> enteredTurns.add(payload.path("turn_id").asText());
-                        case "STEERING", "FOLLOW_UP" -> inputs.add(message.path("content").asText());
-                        default -> { }
-                    }
-                }
-                default -> { }
-            }
-        }
-        Collections.reverse(inputs);
-        return List.copyOf(inputs);
-    }
-
-    /** 只接受可追溯到初始化和各原始回合的用户意图。投影本身不证明历史完整。 */
-    static boolean hasCompleteUserInputs(List<RuntimeEvent> events) {
-        boolean startedFromSystem = false;
-        var recordedTurns = new HashSet<String>();
-        for (RuntimeEvent event : events) {
-            switch (event.type()) {
-                case "context.seed" -> {
-                    var entries = data(event).path("entries");
-                    if (!entries.isArray() || entries.isEmpty()) return false;
-                    for (var entry : entries) {
-                        if (!"system".equals(entry.path("message").path("role").asText())) return false;
-                    }
-                    startedFromSystem = true;
-                }
-                case "turn.started" -> {
-                    var payload = data(event);
-                    String id = payload.path("turn_id").asText();
-                    if (!id.isBlank() && !payload.path("input").asText().isBlank()) recordedTurns.add(id);
-                }
-                case "model.message" -> {
-                    var payload = data(event);
-                    var message = payload.path("message");
                     String source = message.path("source").asText();
-                    if ("USER".equals(source) && !recordedTurns.contains(payload.path("turn_id").asText())) return false;
-                    if (("STEERING".equals(source) || "FOLLOW_UP".equals(source))
-                            && message.path("content").asText().isBlank()) return false;
+                    boolean correction = "STEERING".equals(source) || "FOLLOW_UP".equals(source);
+                    if ("USER".equals(source) || correction) {
+                        String id = payload.path("turn_id").asText();
+                        enteredTurns.add(id);
+                        expectingStart.add(id);
+                    }
+                    if (correction) {
+                        String text = message.path("content").asText();
+                        if (text.isBlank()) missingInput = true;
+                        else inputs.add(text);
+                    }
                 }
                 default -> { }
             }
         }
-        return startedFromSystem;
+        return new TaskIntent(List.of(), true, "");
     }
 
     private static List<LlmClient.Message> replay(List<RuntimeEvent> events,
