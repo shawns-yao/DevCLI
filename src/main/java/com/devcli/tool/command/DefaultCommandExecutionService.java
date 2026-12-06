@@ -75,12 +75,25 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
     }
 
     @Override
+    public boolean executesOnHost(boolean sandboxRequired) {
+        return !sandboxRequired || sandboxMode != SandboxMode.DOCKER;
+    }
+
+    @Override
     public boolean providesIsolation(boolean sandboxRequired) {
         return sandboxRequired && (sandboxMode == SandboxMode.DOCKER || sandboxMode == SandboxMode.WINDOWS_NATIVE);
     }
 
     @Override
     public void validateRequest(Request request) {
+        try {
+            if (!java.nio.file.Files.isDirectory(request.workingDirectory())
+                    || !request.workingDirectory().toRealPath().startsWith(request.projectRoot().toRealPath())) {
+                throw new com.devcli.policy.PolicyException("cwd 必须是项目内已存在的目录");
+            }
+        } catch (java.io.IOException unavailable) {
+            throw new com.devcli.policy.PolicyException("无法解析命令工作目录");
+        }
         if (request.sandboxRequired() && !providesIsolation(true)) {
             try {
                 HostWarnCommandPolicy.validateAndNormalize(request.command());
@@ -98,9 +111,11 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
             String encoded = java.util.Base64.getEncoder().encodeToString(
                     ("$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; "
                             + "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
-                            + "New-PSDrive -Name Work -PSProvider FileSystem -Root '"
+                             + "$env:GIT_PAGER='cat'; $env:GIT_TERMINAL_PROMPT='0'; $env:GIT_EDITOR='false'; "
+                             + "New-PSDrive -Name Work -PSProvider FileSystem -Root '"
                             + request.projectRoot().toString().replace("'", "''")
-                            + "' | Out-Null; Set-Location -LiteralPath 'Work:\\'; "
+                             + "' | Out-Null; Set-Location -LiteralPath 'Work:\\"
+                             + request.relativeWorkingDirectory().toString().replace("'", "''") + "'; "
                             + request.command() + "; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }")
                             .getBytes(StandardCharsets.UTF_16LE));
             return runProcess(List.of(shell, "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded),
@@ -112,7 +127,7 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
         String hostCommand = HostWarnCommandPolicy.validateAndNormalize(request.command());
         hostCommand = withMavenRepository(hostCommand, mavenRepository);
         Request hostRequest = new Request(hostCommand, request.projectRoot(), request.timeoutSeconds(),
-                true, request.executionContext());
+                true, request.executionContext(), request.relativeWorkingDirectory());
         Result result = hostBackend.execute(hostRequest);
         return new Result(result.exitCode(),
                 "⚠️ 主机模式 HOST_RESTRICTED（兼容 HOST_WARN）：仅限制命令，不提供操作系统隔离。"
@@ -144,16 +159,17 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
                 "--read-only",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m",
                 "--tmpfs", "/root:rw,noexec,nosuid,nodev,size=256m",
-                "--mount", mount,
-                "--workdir", "/workspace",
-                config.image(), "sh", "-lc", request.command()));
+                "--mount", mount));
         if (!config.mavenRepository().isBlank() && isMavenCommand(request.command())) {
-            int workdirIndex = command.indexOf("--workdir");
-            command.addAll(workdirIndex, List.of(
+            command.addAll(List.of(
                     "--mount", "type=bind,src=" + config.mavenRepository()
                             + ",dst=/maven-repository,readonly",
                     "--env", "MAVEN_OPTS=-Dmaven.repo.local=/maven-repository"));
         }
+        command.addAll(List.of(
+                "--env", "GIT_PAGER=cat", "--env", "GIT_TERMINAL_PROMPT=0", "--env", "GIT_EDITOR=false",
+                "--workdir", Path.of("/workspace").resolve(request.relativeWorkingDirectory()).toString().replace('\\', '/'),
+                config.image(), "sh", "-lc", request.command()));
         if (config.user() != null && !config.user().isBlank()) {
             command.add(2, config.user());
             command.add(2, "--user");
@@ -244,15 +260,19 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
                 return Result.timedOut("准备工作区期间命令期限已到，未启动进程");
             }
             ProcessBuilder builder = new ProcessBuilder(command);
-            builder.directory(request.projectRoot().toFile());
+            builder.directory(request.workingDirectory().toFile());
             builder.redirectErrorStream(true);
             CommandEnvironment.filter(builder.environment());
+            builder.environment().put("GIT_PAGER", "cat");
+            builder.environment().put("GIT_TERMINAL_PROMPT", "0");
+            builder.environment().put("GIT_EDITOR", "false");
             process = windowsNative
                     ? com.devcli.sandbox.WindowsSandboxProcess.start(command, request.projectRoot(), true,
                             request.timeoutSeconds(), request.executionContext()::isCancelled, true)
                     : builder.start();
             Process running = process;
             termination = termination(running, externalCleanup);
+            running.getOutputStream().close();
             cancellationRegistration = request.executionContext().cancellationToken()
                     .onCancel(ignored -> signalProcessTree(running));
             Future<CapturedOutput> output = outputReader.submit(() -> readOutput(running));

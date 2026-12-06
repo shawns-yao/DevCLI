@@ -187,16 +187,14 @@ final class CliDisplay {
                                          com.devcli.policy.TaskGrant exception,
                                          SwitchableHitlHandler hitlHandler) {
         java.util.Set<String> tools = hitlHandler.approvedAllTools();
-        java.util.Set<String> servers = hitlHandler.approvedAllServers();
         ui.println("🎫 授权状态：");
         ui.println("   本轮例外：" + describeGrant(exception));
         ui.println("   规则层（持久）：" + (permissionRuleSummary.isEmpty()
                 ? "无（只按逐次审批判定）" : permissionRuleSummary));
-        if (tools.isEmpty() && servers.isEmpty()) {
+        if (tools.isEmpty()) {
             ui.println("   放行缓存：空");
         } else {
-            ui.println("   放行缓存：工具 " + (tools.isEmpty() ? "无" : String.join("、", tools))
-                    + "；MCP server " + (servers.isEmpty() ? "无" : String.join("、", servers)));
+            ui.println("   放行缓存：工具 " + String.join("、", tools));
         }
         ui.println("   放行缓存只在本轮任务内有效，每轮任务开始时自动清空。\n");
     }

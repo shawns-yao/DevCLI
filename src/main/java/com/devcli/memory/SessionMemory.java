@@ -6,8 +6,6 @@ import com.devcli.tool.CommandResultMetadata;
 import com.devcli.tool.ToolSideChannel;
 import com.devcli.tool.ToolStatus;
 import com.devcli.tool.ToolErrorCode;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 import java.util.Set;
@@ -50,8 +48,6 @@ import java.util.Optional;
  */
 public class SessionMemory {
 
-    private static final Logger log = LoggerFactory.getLogger(SessionMemory.class);
-
     /** 条目数量只是防御性硬上限，正常治理由 Token 预算和重要性完成。 */
     public static final int DEFAULT_MAX_TOOL_RESULTS = 64;
     public static final int DEFAULT_EVIDENCE_TOKEN_BUDGET = 6_000;
@@ -59,15 +55,11 @@ public class SessionMemory {
     public static final int DEFAULT_MAX_VOLATILE_FACTS = 16;
     /** 单条证据摘要的字符上限；有归档的原文通过 ToolResultArtifact 恢复。 */
     public static final int TOOL_RESULT_RENDER_CHARS = 1_500;
-    public static final int DEFAULT_MAX_RAG_EVIDENCE = 8;
-    // Bug #9 修复：第一个捕获组改为 \w+，只匹配 chunkType (method/class/file)
 
     private final int maxToolResults;
     private final int evidenceTokenBudget;
     private final int maxVolatileFacts;
-    private final int maxRagEvidence;
     private final LinkedList<ToolEvidence> recentToolResults = new LinkedList<>();
-    private final LinkedList<RagEvidence> ragEvidenceMemory = new LinkedList<>();
     private final LinkedList<KeyFact> volatileFacts = new LinkedList<>();
     private final LinkedHashMap<String, String> taskState = new LinkedHashMap<>();
     private final LinkedHashMap<String, String> protectedConstraints = new LinkedHashMap<>();
@@ -91,17 +83,12 @@ public class SessionMemory {
     }
 
     public SessionMemory() {
-        this(DEFAULT_MAX_TOOL_RESULTS, DEFAULT_MAX_VOLATILE_FACTS, DEFAULT_MAX_RAG_EVIDENCE);
+        this(DEFAULT_MAX_TOOL_RESULTS, DEFAULT_MAX_VOLATILE_FACTS);
     }
 
     public SessionMemory(int maxToolResults, int maxVolatileFacts) {
-        this(maxToolResults, maxVolatileFacts, DEFAULT_MAX_RAG_EVIDENCE);
-    }
-
-    public SessionMemory(int maxToolResults, int maxVolatileFacts, int maxRagEvidence) {
         this.maxToolResults = Math.max(1, maxToolResults);
         this.maxVolatileFacts = Math.max(1, maxVolatileFacts);
-        this.maxRagEvidence = Math.max(1, maxRagEvidence);
         this.evidenceTokenBudget = Math.max(1_000,
                 maxToolResults == DEFAULT_MAX_TOOL_RESULTS
                         ? DEFAULT_EVIDENCE_TOKEN_BUDGET
@@ -299,7 +286,6 @@ public class SessionMemory {
                     .forEach(modifiedFiles::add);
         }
         evictToolResultsIfNeeded();
-        recordRagEvidenceIfPresent(toolName, safeArgs, result, sideChannels);
     }
 
     private void mergeOrAppend(ToolEvidence incoming) {
@@ -442,10 +428,6 @@ public class SessionMemory {
         return Collections.unmodifiableList(new ArrayList<>(recentToolResults));
     }
 
-    public synchronized List<RagEvidence> getRagEvidenceMemory() {
-        return Collections.unmodifiableList(new ArrayList<>(ragEvidenceMemory));
-    }
-
     // ─────────────────────────────────────────────────────────
     // taskState
     // ─────────────────────────────────────────────────────────
@@ -538,8 +520,8 @@ public class SessionMemory {
     /** 状态摘要给 /memory 命令显示。 */
     public synchronized String getStatusSummary() {
         return String.format(Locale.ROOT,
-                "会话记忆: %d 工具证据 / %d RAG证据 / %d 工作状态 / %d 关键事件 / 预算 %d tokens",
-                recentToolResults.size(), ragEvidenceMemory.size(), taskState.size(), volatileFacts.size(),
+                "会话记忆: %d 工具证据 / %d 工作状态 / %d 关键事件 / 预算 %d tokens",
+                recentToolResults.size(), taskState.size(), volatileFacts.size(),
                 evidenceTokenBudget);
     }
 
@@ -553,38 +535,6 @@ public class SessionMemory {
         return volatileFacts.size();
     }
 
-    /** 获取 RAG 证据数量（供维护服务使用）。 */
-    public synchronized int getRagEvidenceCount() {
-        return ragEvidenceMemory.size();
-    }
-
-    /**
-     * 清理失效的 RAG 证据（供维护服务调用）。
-     *
-     * @param symbolInvalidation 符号失效记录
-     * @return 清理的证据数量
-     */
-    public synchronized int pruneInvalidEvidence(com.devcli.rag.SymbolInvalidation symbolInvalidation) {
-        if (symbolInvalidation == null) {
-            return 0;
-        }
-        String oldEpoch = symbolInvalidation.oldIndexEpoch();
-        if (oldEpoch == null || oldEpoch.isBlank()) {
-            return 0;
-        }
-        int sizeBefore = ragEvidenceMemory.size();
-        ragEvidenceMemory.removeIf(evidence -> {
-            String evidenceEpoch = evidence.indexEpoch();
-            return evidenceEpoch != null && evidenceEpoch.equals(oldEpoch);
-        });
-        int removed = sizeBefore - ragEvidenceMemory.size();
-        if (removed > 0) {
-            log.info("pruneInvalidEvidence: removed {} stale RAG evidence from old index epoch {}",
-                removed, oldEpoch);
-        }
-        return removed;
-    }
-
     /** 清空当前任务的会话记忆。 */
     public synchronized void clear() {
         clearProjection();
@@ -594,7 +544,6 @@ public class SessionMemory {
 
     private void clearProjection() {
         recentToolResults.clear();
-        ragEvidenceMemory.clear();
         volatileFacts.clear();
         taskState.clear();
         stateSequences.clear();
@@ -611,40 +560,11 @@ public class SessionMemory {
 
     private boolean hasProjection() {
         return !recentToolResults.isEmpty()
-                || !ragEvidenceMemory.isEmpty()
                 || !volatileFacts.isEmpty()
                 || !taskState.isEmpty()
                 || !modifiedFiles.isEmpty()
                 || !attemptDigests.isEmpty()
                 || !taskLedger.isEmpty();
-    }
-
-    private void pruneEvidenceForOldSymbolVersion(String oldSymbolVersion) {
-        if (oldSymbolVersion == null) {
-            return;
-        }
-        String version = oldSymbolVersion.trim();
-        if (version.isEmpty() || "none".equals(version)) {
-            return;
-        }
-        int sizeBefore = ragEvidenceMemory.size();
-        ragEvidenceMemory.removeIf(evidence -> version.equals(evidence.symbolVersion()));
-        int removed = sizeBefore - ragEvidenceMemory.size();
-        if (removed > 0) {
-            log.info("pruneEvidenceForNegativeFact: removed {} stale RAG evidence with symbolVersion={}",
-                    removed, version);
-        }
-    }
-
-    private void addRagEvidence(RagEvidence evidence) {
-        ragEvidenceMemory.removeIf(existing ->
-                existing.filePath().equals(evidence.filePath())
-                        && existing.symbolName().equals(evidence.symbolName())
-                        && existing.symbolVersion().equals(evidence.symbolVersion()));
-        ragEvidenceMemory.addLast(evidence);
-        while (ragEvidenceMemory.size() > maxRagEvidence) {
-            ragEvidenceMemory.removeFirst();
-        }
     }
 
     /** 单条工具调用证据。 */
@@ -885,16 +805,6 @@ public class SessionMemory {
         }
     }
 
-    public record RagEvidence(String filePath,
-                              String symbolName,
-                              String chunkType,
-                              String symbolVersion,
-                              String classpathEpoch,
-                              String indexEpoch,
-                              String query,
-                              double similarity,
-                              Instant capturedAt) {}
-
     public synchronized String renderForPrompt() {
         return renderForPrompt(SessionView.FULL);
     }
@@ -919,12 +829,8 @@ public class SessionMemory {
         Set<String> running = taskLedger.entries().stream()
                 .filter(entry -> entry.status() == TaskLedger.StepStatus.RUNNING)
                 .map(entry -> entry.stepId()).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        return new SessionMemoryRenderer(snapshot(), List.copyOf(recentToolResults), List.copyOf(ragEvidenceMemory),
+        return new SessionMemoryRenderer(snapshot(), List.copyOf(recentToolResults),
                 running, taskLedger.renderPostCompactRestore());
     }
 
-    private void recordRagEvidenceIfPresent(String toolName, String argsJson, String result, List<ToolSideChannel> sideChannels) {
-        new SessionRagEvidenceParser(this::addRagEvidence, this::addVolatileFact, this::pruneEvidenceForOldSymbolVersion)
-                .record(toolName, argsJson, result, sideChannels);
-    }
 }

@@ -8,16 +8,14 @@ import java.util.List;
  */
 public record CompactBoundaryRuntimeState(
         List<String> loadedSkills,
-        String ragEpoch,
         String mcpToolSnapshot,
         boolean postCompactRestoreEnabled
 ) {
     public static final CompactBoundaryRuntimeState EMPTY =
-            new CompactBoundaryRuntimeState(List.of(), "none", "none", false);
+            new CompactBoundaryRuntimeState(List.of(), "none", false);
 
     public CompactBoundaryRuntimeState {
         loadedSkills = normalizeList(loadedSkills);
-        ragEpoch = normalizeText(ragEpoch);
         mcpToolSnapshot = normalizeText(mcpToolSnapshot);
     }
 
@@ -25,26 +23,7 @@ public record CompactBoundaryRuntimeState(
         if (postCompactRestoreEnabled == enabled) {
             return this;
         }
-        return new CompactBoundaryRuntimeState(loadedSkills, ragEpoch, mcpToolSnapshot, enabled);
-    }
-
-    public static String mergeRagEpochSnapshots(String... snapshots) {
-        if (snapshots == null || snapshots.length == 0) {
-            return "none";
-        }
-        LinkedHashSet<String> merged = new LinkedHashSet<>();
-        for (String snapshot : snapshots) {
-            if (snapshot == null || snapshot.isBlank()) {
-                continue;
-            }
-            for (String part : snapshot.split(",")) {
-                String epoch = part.trim();
-                if (!epoch.isBlank() && !"none".equalsIgnoreCase(epoch)) {
-                    merged.add(epoch);
-                }
-            }
-        }
-        return merged.isEmpty() ? "none" : String.join(", ", merged);
+        return new CompactBoundaryRuntimeState(loadedSkills, mcpToolSnapshot, enabled);
     }
 
     private static List<String> normalizeList(List<String> values) {

@@ -118,7 +118,7 @@ final class StepExecutionCoordinator {
     }
 
     String execute(List<AgentOrchestrator.ExecutionStep> steps, TraceContext traceContext) {
-        delegationBudget = AgentBudget.fromLlmClient(llmClient);
+        delegationBudget = AgentBudget.forCurrentRun();
         delegationSystemPrompt = systemPrompt.get();
         try (DelegationState state = new DelegationState(Path.of(toolRegistry.getProjectPath()))) {
             delegationState = state;

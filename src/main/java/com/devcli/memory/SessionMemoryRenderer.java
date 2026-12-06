@@ -9,16 +9,14 @@ final class SessionMemoryRenderer {
     private final SessionSnapshot snapshot;
     private final Map<String, String> taskState;
     private final List<ToolEvidence> recentToolResults;
-    private final List<RagEvidence> ragEvidenceMemory;
     private final Set<String> runningSteps;
     private final String ledgerRestore;
 
-    SessionMemoryRenderer(SessionSnapshot snapshot, List<ToolEvidence> evidence, List<RagEvidence> rag,
+    SessionMemoryRenderer(SessionSnapshot snapshot, List<ToolEvidence> evidence,
                           Set<String> runningSteps, String ledgerRestore) {
         this.snapshot = snapshot;
         this.taskState = snapshot.workState();
         this.recentToolResults = evidence;
-        this.ragEvidenceMemory = rag;
         this.runningSteps = runningSteps;
         this.ledgerRestore = ledgerRestore;
     }
@@ -97,23 +95,6 @@ final class SessionMemoryRenderer {
             for (KeyEventSnapshot fact : ranked) {
                 section.append("- ").append(fact.description());
                 appendOrigin(section, fact.agentId(), fact.stepId());
-                section.append('\n');
-            }
-            appendBudgeted(sb, section.toString(), effectiveBudget);
-        }
-        if (shouldRenderToolEvidence(effectiveView) && !ragEvidenceMemory.isEmpty()) {
-            StringBuilder section = new StringBuilder("### RAG 证据记忆（绑定 SymbolVersion）\n\n");
-            List<RagEvidence> reversed = new ArrayList<>(ragEvidenceMemory);
-            Collections.reverse(reversed);
-            for (RagEvidence evidence : reversed) {
-                section.append("- [").append(evidence.chunkType()).append(':').append(evidence.symbolName()).append("] ")
-                        .append(evidence.filePath())
-                        .append(" | symbolVersion=").append(evidence.symbolVersion())
-                        .append(" | indexEpoch=").append(evidence.indexEpoch())
-                        .append(" | classpathEpoch=").append(evidence.classpathEpoch());
-                if (!evidence.query().isBlank()) {
-                    section.append(" | query=").append(evidence.query());
-                }
                 section.append('\n');
             }
             appendBudgeted(sb, section.toString(), effectiveBudget);
@@ -225,7 +206,6 @@ final class SessionMemoryRenderer {
         appendOpenTaskSection(sb);
         if (shouldRenderToolEvidence(effectiveView)) {
             appendKeyToolReferenceSection(sb);
-            appendRagEpochSection(sb);
         }
         return sb.toString().trim();
     }
@@ -336,27 +316,6 @@ final class SessionMemoryRenderer {
         }
         String toolCallId = MicrocompactBoundary.toolCallId(result);
         return toolCallId.isBlank() ? "" : "toolCallId=" + toolCallId;
-    }
-
-    private void appendRagEpochSection(StringBuilder sb) {
-        if (ragEvidenceMemory.isEmpty()) {
-            return;
-        }
-        appendSectionBreak(sb);
-        sb.append("### RAG 证据 epoch\n\n");
-        List<RagEvidence> reversed = new ArrayList<>(ragEvidenceMemory);
-        Collections.reverse(reversed);
-        for (RagEvidence evidence : reversed) {
-            sb.append("- [").append(evidence.chunkType()).append(':').append(evidence.symbolName()).append("] ")
-                    .append(evidence.filePath())
-                    .append(" | symbolVersion=").append(evidence.symbolVersion())
-                    .append(" | indexEpoch=").append(evidence.indexEpoch())
-                    .append(" | classpathEpoch=").append(evidence.classpathEpoch());
-            if (!evidence.query().isBlank()) {
-                sb.append(" | query=").append(evidence.query());
-            }
-            sb.append('\n');
-        }
     }
 
     private static void appendSectionBreak(StringBuilder sb) {

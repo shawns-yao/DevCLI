@@ -95,8 +95,8 @@ public record ApprovalRequest(
 
     public static ApprovalRequest projectTrust(String project) {
         return new ApprovalRequest("project_trust", "{}", "项目信任", "项目脚本、Hook 和 MCP 可能执行代码",
-                null, project, "是否将此项目设为可信？信任用于项目权限规则，并允许加载项目的 Hook 与 MCP 配置。"
-                + "\n选择否将保存未信任决定，保留用户级配置。命令仍遵循当前的权限规则和审批。",
+                null, project, "是否将此项目设为可信？信任允许加载项目的权限规则、Hook 和 MCP 配置。"
+                + "\n选择否会保存未信任决定，保留用户级配置。主机命令继续按当前模式和规则审批。",
                 false, false, true, null, false);
     }
     private static final ObjectMapper MAPPER = new ObjectMapper();

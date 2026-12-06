@@ -17,27 +17,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-/**
- * 用模型实现的权限分类器。
- *
- * <p><b>判定取向（2026-09-23 对齐参照实现）：默认放行，只阻止明确有害的动作。</b>
- * 内置风险判据按用户意图求值；用户 hard_deny / soft_deny 不由分类器解除。
- * 用户意图是最终信号，所以输入里带经 {@link TrustedIntentContext} 收窄的可信意图上下文。</p>
- *
- * <p>调用是同步的：判定必须在动作执行前完成，没有异步的余地。模型客户端自身的读超时是分钟级
- * （见 {@code AbstractOpenAiCompatibleClient}），对审批路径来说太长，因此这里用独立的 daemon
- * 线程池 + {@link Future#get} 施加自己的超时。超时后底层 HTTP 调用可能仍在跑，但本方法立即
- * 失败关闭，不再等它。</p>
- *
- * <p>任何异常都不向上抛「未决」，一律转成 {@link IOException}：调用方据此按阻止处理。
- * 分类器只有「阻止」与「放行」两种输出，没有「判断不出来，还是问一下用户」。
- * <b>注意默认放行与失败关闭是两个方向</b>：判定逻辑默认放行，但调用失败、超时、响应不可解析
- * 一律按阻止处理。混同这两者会让分类器变成一个可以被畸形输出绕过的开关。</p>
- */
+/** 对未决工具调用生成放行、单次确认或禁止决定；模型调用使用独立期限。 */
 public class LlmPermissionClassifier implements PermissionClassifier, AutoCloseable {
 
-    private static final String BLOCK_OPEN = "<block>";
-    private static final String BLOCK_CLOSE = "</block>";
+    private static final String DECISION_OPEN = "<decision>";
+    private static final String DECISION_CLOSE = "</decision>";
     private static final String REASON_OPEN = "<reason>";
     private static final String REASON_CLOSE = "</reason>";
 
@@ -45,7 +29,7 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
      * 分类器工作线程数。
      *
      * <p>它只在 {@code auto} 模式下、规则层未决时被调用，正常频率很低；固定 2 个同时起到限流作用——
-     * 若模型侧持续卡住，后续调用会在队列里耗尽自己的超时并按拒绝处理，而不是无限堆积线程。</p>
+     * 若模型侧持续卡住，后续调用会在队列里耗尽自己的超时并需单次确认，而不是无限堆积线程。</p>
      */
     private static final int WORKER_COUNT = 2;
 
@@ -81,19 +65,7 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
         return prompt;
     }
 
-    /**
-     * 按项目约定装配：提示词走 {@link PromptRepository}（只支持可信的用户级覆盖，忽略项目级覆盖），
-     * 超时走 {@link ConfigResolver}。
-     *
-     * <p>默认 30 秒是按实测端点延迟校准的（实测中位延迟 12.0 秒；10 秒下 21 条样本有 14 条超时并
-     * 全部 fail-closed 成拒绝，30 秒下 21/21 可评分）。这个默认值仍然只是「对已实测端点保守」，
-     * 更慢的端点需要上调，因此超时拒绝消息会自报超时值与可调参数，用户不必先读文档。
-     * 见 {@code docs/adr/0006}。</p>
-     *
-     * <p>注意取值范围上限 120 秒与工具批次预算（默认 90 秒）的关系：审批链要求工具剩余时间足以
-     * 覆盖分类器预算，否则直接拒绝、不启动分类器。因此把超时设到 90 秒以上会让分类器永远不启动，
-     * {@code auto} 彻底失效——超时拒绝消息里带了这个约束。</p>
-     */
+    /** 使用可信的用户级提示词覆盖及现有分类期限，不读取项目级提示词。 */
     public static LlmPermissionClassifier createDefault(Supplier<LlmClient> client) {
         long seconds = ConfigResolver.longValue(
                 "devcli.permission.classifier.timeout.seconds",
@@ -107,7 +79,7 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
     public Verdict classify(Request request) throws IOException {
         LlmClient active = client.get();
         if (active == null) {
-            throw new IOException("当前没有可用的模型客户端，按拒绝处理");
+            throw new IOException("当前没有可用的模型客户端，需单次确认");
         }
         List<LlmClient.Message> messages = List.of(
                 LlmClient.Message.system(withUserRules(systemPrompt, request.rules())),
@@ -123,14 +95,14 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
-            throw new IOException("权限分类器调用被中断，按拒绝处理");
+            throw new IOException("权限分类器调用被中断，需单次确认");
         } catch (ExecutionException failure) {
             Throwable cause = failure.getCause() == null ? failure : failure.getCause();
             throw new IOException("权限分类器调用失败：" + cause.getMessage(), cause);
         }
 
         if (response == null || response.content() == null || response.content().isBlank()) {
-            throw new IOException("权限分类器返回空响应，按拒绝处理");
+            throw new IOException("权限分类器返回空响应，需单次确认");
         }
         return parseVerdict(response.content());
     }
@@ -140,21 +112,9 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
         return timeoutMillis;
     }
 
-    /**
-     * 超时拒绝消息：必须自解释。
-     *
-     * <p>用户看到这条消息时已经在 {@code auto} 模式下被拒了，而他大概率不知道超时是按端点校准的。
-     * 因此消息里直接给出超时值、可调参数与设置方式，用户不必先读文档才知道能调。</p>
-     *
-     * <p>只认系统属性与环境变量（{@link ConfigResolver} 不读 {@code .env}），这一点必须写明：
-     * 项目里模型配置走 {@code .env}，用户会自然以为通用。</p>
-     *
-     * <p>「调大后须仍小于工具批次预算」是硬约束：审批链要求工具剩余时间足以覆盖分类器预算，
-     * 否则直接拒绝且不启动分类器。预算不足那条拒绝消息在 {@link HitlToolRegistry} 里，
-     * 会给出分类器预算与工具剩余的实际秒数，两条消息互为补充。</p>
-     */
+    /** 失败由审批链转为本次人工确认，无交互通道则拒绝。 */
     static String timeoutMessage(long timeoutMillis) {
-        return "权限分类器超时（" + describeTimeout(timeoutMillis) + "），按拒绝处理；"
+        return "权限分类器超时（" + describeTimeout(timeoutMillis) + "），需单次确认；"
                 + "如频繁出现，说明本端点延迟高于该值，可调大 devcli.permission.classifier.timeout.seconds"
                 + "（系统属性或环境变量 DEVCLI_PERMISSION_CLASSIFIER_TIMEOUT_SECONDS，非 .env；"
                 + "调大后须仍小于工具批次预算，否则分类器不会被启动）";
@@ -208,34 +168,24 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
                 + request.intentContext();
     }
 
-    /**
-     * 解析模型响应。
-     *
-     * <p>格式与参照实现一致：{@code <block>yes|no</block>} 加可选的 {@code <reason>}。用标记而不是
-     * JSON，是因为模型在自由文本里包裹 JSON 的形态太多（代码围栏、前后说明、尾随逗号），
-     * 而标记只需匹配一对定界符。</p>
-     *
-     * <p>取值不是 yes / no 一律视为不可解析并失败关闭。这是「默认放行」取向下最容易出错的地方：
-     * <b>判定默认放行，但解析失败必须默认阻止</b>——把解析不出来当成放行，等于把分类器变成
-     * 一个可以被畸形输出绕过的开关。</p>
-     */
+    /** 只接受当前三态协议；无效响应交回审批链，不能推断为允许。 */
     static Verdict parseVerdict(String raw) throws IOException {
         if (raw == null) {
             throw new IOException("权限分类器返回空响应，按阻止处理");
         }
-        int start = raw.indexOf(BLOCK_OPEN);
-        int end = start < 0 ? -1 : raw.indexOf(BLOCK_CLOSE, start + BLOCK_OPEN.length());
+        int start = raw.indexOf(DECISION_OPEN);
+        int end = start < 0 ? -1 : raw.indexOf(DECISION_CLOSE, start + DECISION_OPEN.length());
         if (start < 0 || end < 0) {
-            throw new IOException("权限分类器响应中没有 <block> 标记，按阻止处理");
+            throw new IOException("权限分类器响应中没有完整的 <decision> 标记");
         }
-        String value = raw.substring(start + BLOCK_OPEN.length(), end).trim();
-        if (!"yes".equalsIgnoreCase(value) && !"no".equalsIgnoreCase(value)) {
-            throw new IOException("权限分类器响应的 <block> 取值必须是 yes 或 no，实际为「"
-                    + value + "」，按阻止处理");
-        }
-        boolean block = "yes".equalsIgnoreCase(value);
+        String value = raw.substring(start + DECISION_OPEN.length(), end).trim();
         String reason = reasonOf(raw, end);
-        return block ? Verdict.block(reason) : Verdict.allow(reason);
+        return switch (value.toLowerCase(java.util.Locale.ROOT)) {
+            case "allow" -> Verdict.allow(reason);
+            case "ask" -> Verdict.ask(reason);
+            case "deny" -> Verdict.deny(reason);
+            default -> throw new IOException("权限分类器 decision 必须为 allow、ask 或 deny，实际为「" + value + "」");
+        };
     }
 
     /** 取 {@code <reason>} 内容；缺失返回空串——理由缺失不影响判定，但会进审计与用户可见提示。 */

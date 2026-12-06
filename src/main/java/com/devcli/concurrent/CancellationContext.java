@@ -15,16 +15,24 @@ public final class CancellationContext {
     }
 
     public static RunContext startRunContext(Path projectPath) {
-        RunContext context = new RunContext(projectPath, LOCAL.get());
-        LOCAL.set(context);
-        return context;
+        return startRunContext(projectPath, RunBudgetLimits.interactive());
+    }
+
+    public static RunContext startRunContext(Path projectPath, RunBudgetLimits limits) {
+        return startRunContext(projectPath, null, "", "main", RecoveryEvidenceSink.NO_OP, limits);
     }
 
     public static RunContext startRunContext(Path projectPath, String runId,
                                              String threadId, String branchId,
                                              RecoveryEvidenceSink evidenceSink) {
+        return startRunContext(projectPath, runId, threadId, branchId, evidenceSink, RunBudgetLimits.interactive());
+    }
+
+    public static RunContext startRunContext(Path projectPath, String runId,
+                                             String threadId, String branchId,
+                                             RecoveryEvidenceSink evidenceSink, RunBudgetLimits limits) {
         RunContext context = new RunContext(
-                projectPath, runId, threadId, branchId, evidenceSink, LOCAL.get());
+                projectPath, runId, threadId, branchId, evidenceSink, limits, LOCAL.get());
         LOCAL.set(context);
         return context;
     }

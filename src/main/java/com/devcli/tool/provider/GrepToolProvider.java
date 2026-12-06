@@ -8,15 +8,18 @@ import com.devcli.tool.ToolRegistry;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 public final class GrepToolProvider implements ToolProvider {
     private static final int DEFAULT_LIMIT = 100;
     private static final int MAX_LIMIT = 500;
+    private static final int MAX_CONTEXT_LINE_CHARS = 240;
     private static final long MAX_FILE_BYTES = 1_000_000;
 
     @Override
@@ -30,7 +33,8 @@ public final class GrepToolProvider implements ToolProvider {
                         new ToolParameter("path", "string", "可选搜索路径，默认当前项目根", false),
                         new ToolParameter("regex", "boolean", "是否按正则表达式搜索，默认 true", false),
                         new ToolParameter("case_sensitive", "boolean", "是否区分大小写，默认 true", false),
-                        new ToolParameter("limit", "integer", "最大返回匹配行数，默认 100，上限 500", false)
+                        new ToolParameter("limit", "integer", "最大返回匹配行数，默认 100，上限 500", false),
+                        new ToolParameter("context_lines", "integer", "返回每处匹配前后各 0–3 行，默认 0", false)
                 ),
                 args -> grep(args, context)
         ));
@@ -51,6 +55,7 @@ public final class GrepToolProvider implements ToolProvider {
         boolean regex = parseBoolean(args.get("regex"), true);
         boolean caseSensitive = parseBoolean(args.get("case_sensitive"), true);
         int limit = parseLimit(args.get("limit"));
+        int contextLines = Integer.parseInt(args.getOrDefault("context_lines", "0"));
         Pattern compiled = null;
         String plainNeedle = pattern;
         if (regex) {
@@ -68,7 +73,8 @@ public final class GrepToolProvider implements ToolProvider {
         Path root = projectRoot(context.projectPath());
         List<Path> files = context.executionEnvironment().findFiles(root, start);
 
-        List<String> matches = new ArrayList<>();
+        List<String> output = new ArrayList<>();
+        int remaining = limit;
         for (Path file : files) {
             if (!withinSizeLimit(file, context)) {
                 continue;
@@ -79,22 +85,40 @@ public final class GrepToolProvider implements ToolProvider {
             } catch (IOException | RuntimeException ignored) {
                 continue;
             }
-            for (int i = 0; i < lines.size(); i++) {
+            Set<Integer> matches = new LinkedHashSet<>();
+            for (int i = 0; i < lines.size() && matches.size() < remaining; i++) {
                 String line = lines.get(i);
                 boolean found = compiled == null
                         ? plainMatch(line, plainNeedle, caseSensitive)
                         : compiled.matcher(line).find();
-                if (!found) {
-                    continue;
-                }
-                matches.add(relative(root, file) + ":" + (i + 1) + ": " + line.strip());
-                if (matches.size() >= limit) {
-                    return ToolOutput.success(String.join("\n", matches));
+                if (found) matches.add(i);
+            }
+            if (matches.isEmpty()) continue;
+            appendMatches(output, relative(root, file), lines, matches, contextLines);
+            remaining -= matches.size();
+            if (remaining == 0) break;
+        }
+        return ToolOutput.success(output.isEmpty() ? "(no matches)" : String.join("\n", output));
+    }
+
+    private void appendMatches(List<String> output, String path, List<String> lines,
+                               Set<Integer> matches, int contextLines) {
+        int next = 0;
+        for (int match : matches) {
+            int from = Math.max(next, match - contextLines);
+            int end = Math.min(lines.size(), match + contextLines + 1);
+            for (int i = from; i < end; i++) {
+                String line = lines.get(i).strip();
+                if (matches.contains(i)) {
+                    output.add(path + ":" + (i + 1) + ": " + line);
+                } else {
+                    String preview = line.length() > MAX_CONTEXT_LINE_CHARS
+                            ? "[相邻行过长，请使用 read_file 核对]" : line;
+                    output.add(path + "-" + (i + 1) + "- " + preview);
                 }
             }
+            next = end;
         }
-        return ToolOutput.success(matches.isEmpty()
-                ? "(no matches)" : String.join("\n", matches));
     }
 
     private boolean withinSizeLimit(Path file, ToolContext context) {

@@ -6,10 +6,10 @@ import java.io.IOException;
  * 权限分类器：判定一次工具调用该不该被阻止。
  *
  * <p>只接收规则、项目编辑和强制人工确认处理后仍未决的动作。主机命令还要求项目已信任。
- * 分类器只返回阻止或放行；连续 3 次或累计 20 次阻止后，审批链退出 auto 并询问当前操作。</p>
+ * 分类器区分放行、需要人工确认和禁止，不改变会话权限模式。</p>
  *
- * <p><b>判定取向（2026-09-23 对齐参照实现）：默认放行，只阻止明确有害的动作。</b>
- * 内置软阻止风险可由明确用户意图清除，用户配置的 hard_deny / soft_deny 不由分类器解除。
+ * <p>普通任务操作默认允许，需要额外授权的风险动作请求单次确认，禁止动作直接拒绝。
+ * 用户配置的 hard_deny / soft_deny 不由分类器解除。
  * 用户意图是最终信号，因此输入必须包含可信意图上下文：意图只能从真实用户消息里读出来。</p>
  *
  * <p>上下文先由 {@link TrustedIntentContext} 收窄：Assistant 自述、工具结果、系统注入、插件内容
@@ -32,38 +32,31 @@ public interface PermissionClassifier {
         }
     }
 
-    /**
-     * 判定结果。只有阻止与放行两种——没有「判断不出来，还是问一下用户」。
-     *
-     * <p>{@code block} 的语义与参照实现的 {@code shouldBlock} 一致：判定的是「要不要阻止」，
-     * 不是「要不要放行」。这样默认值就是 {@code false}（放行），与「默认放行」的取向自洽。</p>
-     */
-    record Verdict(boolean block, String reason) {
+    enum Decision { ALLOW, ASK, DENY }
+
+    record Verdict(Decision decision, String reason) {
         public Verdict {
             reason = reason == null ? "" : reason;
         }
 
-        /** 阻止。理由会展示给用户，必须具体。 */
-        public static Verdict block(String reason) {
-            return new Verdict(true, reason);
+        public static Verdict deny(String reason) {
+            return new Verdict(Decision.DENY, reason);
         }
 
-        /**
-         * 放行。
-         *
-         * <p>参照实现在放行时不要求理由。DevCLI 要求给：自动放行必须可见且可归因
-         * （见 {@link HitlHandler#onTaskGrantAllow}），否则用户看到动作被跳过却无从知道
-         * 是谁放行的。这是有意的偏离，见 {@code docs/adr/0011}。</p>
-         */
+        public static Verdict ask(String reason) {
+            return new Verdict(Decision.ASK, reason);
+        }
+
+        /** 自动放行保留具体理由，用于审计和用户可见提示。 */
         public static Verdict allow(String reason) {
-            return new Verdict(false, reason);
+            return new Verdict(Decision.ALLOW, reason);
         }
     }
 
     /**
      * 判断一次动作。
      *
-     * @throws IOException 调用失败、超时或响应不可解析。调用方一律按拒绝处理，不做猜测。
+     * @throws IOException 调用失败、超时或响应不可解析；交互入口仅对本次动作请求确认，无审批通道则拒绝。
      */
     Verdict classify(Request request) throws IOException;
 
@@ -71,8 +64,7 @@ public interface PermissionClassifier {
      * 一次判定可能占用的最长时间；返回 0 表示实现没有声明固定预算。
      * 调用方用它在启动请求前检查工具剩余期限。
      *
-     * <p>因此实现的预算必须明显小于工具批次预算（默认 90 秒）：预算一旦不小于工具剩余期限，
-     * 调用方会直接拒绝且**根本不启动判定**，实现等于失效。默认实现取 30 秒，见
+     * <p>预算不足以完成判定时不启动模型请求，改为本次人工确认。默认实现取 30 秒，见
      * {@link LlmPermissionClassifier}。</p>
      */
     default long decisionTimeoutMillis() {

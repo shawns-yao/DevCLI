@@ -1,14 +1,12 @@
 package com.devcli.rag;
 
+import com.devcli.config.ModelEnvironment;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.devcli.web.RetryInterceptor;
 import okhttp3.*;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,7 +33,7 @@ public class EmbeddingClient {
      * <p>nomic-embed-text / GLM embedding-3 / OpenAI text-embedding-3-large
      * 都接受 ~8K token 输入，对应 ~6K 中文字符或 ~24K 英文字符。
      * 默认 6000 字符兼顾安全裕度（避免 byte-pair 编码后超 8192 token）。
-     * 通过 {@code EMBEDDING_MAX_INPUT_CHARS} 环境变量可覆盖。
+     * 通过 {@code <供应商>_EMBEDDING_MAX_INPUT_CHARS} 环境变量可覆盖。
      */
     private final int maxInputChars;
 
@@ -43,33 +41,45 @@ public class EmbeddingClient {
     private static final int DEFAULT_MAX_INPUT_CHARS = 6000;
 
     public EmbeddingClient() {
-        this.provider = normalizeProvider(getEnv("EMBEDDING_PROVIDER", "ollama"));
-        this.model = getEnv("EMBEDDING_MODEL", "nomic-embed-text:latest");
-        this.baseUrl = getEnv("EMBEDDING_BASE_URL", inferDefaultUrl(provider));
-        this.apiKey = getEnv("EMBEDDING_API_KEY", "");
-        this.maxInputChars = parsePositiveInt(getEnv("EMBEDDING_MAX_INPUT_CHARS", ""), DEFAULT_MAX_INPUT_CHARS);
+        this(configuredSettings());
+    }
+
+    private EmbeddingClient(Settings settings) {
+        this.provider = settings.provider();
+        this.model = settings.model();
+        this.baseUrl = settings.baseUrl();
+        this.apiKey = settings.apiKey();
+        this.maxInputChars = settings.maxInputChars();
     }
 
     public EmbeddingClient(String provider, String model, String baseUrl, String apiKey) {
-        this.provider = normalizeProvider(provider);
-        this.model = model;
-        this.baseUrl = baseUrl;
-        this.apiKey = apiKey;
-        this.maxInputChars = DEFAULT_MAX_INPUT_CHARS;
+        this(new Settings(normalizeProvider(provider), model, baseUrl, apiKey, DEFAULT_MAX_INPUT_CHARS));
     }
+
+    private static Settings configuredSettings() {
+        var endpoint = ModelEnvironment.active(ModelEnvironment.Purpose.EMBEDDING);
+        if (endpoint == null) {
+            return new Settings("ollama", "nomic-embed-text:latest", inferDefaultUrl("ollama"), "", DEFAULT_MAX_INPUT_CHARS);
+        }
+        return new Settings(normalizeProvider(endpoint.value("PROVIDER", "openai")),
+                endpoint.required("MODEL"), endpoint.required("BASE_URL"), endpoint.value("API_KEY", ""),
+                parsePositiveInt(endpoint.value("MAX_INPUT_CHARS", ""), DEFAULT_MAX_INPUT_CHARS));
+    }
+
+    private record Settings(String provider, String model, String baseUrl, String apiKey, int maxInputChars) {}
 
     /**
      * 校验并归一化 provider。
      *
      * <p>未知 provider 直接抛 {@link IllegalArgumentException}（Fail-Fast）。
      * 旧版本会在 {@code embed()} 时静默 fallback 到 ollama，用户拼错 provider
-     * （比如 EMBEDDING_PROVIDER=deepseek）只会拿到 "connection refused" 之类
+     * （比如 <供应商>_EMBEDDING_PROVIDER=deepseek）只会拿到 "connection refused" 之类
      * 难以诊断的错误。这里在构造时就报错，错误信息直接告诉用户支持哪些 provider。
      */
     static String normalizeProvider(String raw) {
         if (raw == null || raw.isBlank()) {
             throw new IllegalArgumentException(
-                    "EMBEDDING_PROVIDER 不能为空，支持值: ollama / openai / zhipu / glm");
+                    "<供应商>_EMBEDDING_PROVIDER 不能为空，支持值: ollama / openai / zhipu / glm");
         }
         String lower = raw.trim().toLowerCase();
         return switch (lower) {
@@ -78,7 +88,7 @@ public class EmbeddingClient {
             // glm 是 zhipu 的别名，归一化成 zhipu 简化下游分支
             case "zhipu", "glm" -> "zhipu";
             default -> throw new IllegalArgumentException(
-                    "未知 EMBEDDING_PROVIDER='" + raw + "'，支持值: ollama / openai / zhipu / glm");
+                    "未知 <供应商>_EMBEDDING_PROVIDER='" + raw + "'，支持值: ollama / openai / zhipu / glm");
         };
     }
 
@@ -265,67 +275,6 @@ public class EmbeddingClient {
                 : text;
     }
 
-    private static String getEnv(String key, String defaultValue) {
-        String value = System.getProperty(key);
-        if (value != null && !value.isEmpty()) {
-            return value.trim();
-        }
-
-        value = System.getenv(key);
-        if (value != null && !value.isEmpty()) {
-            return value.trim();
-        }
-
-        value = readFromDotEnv(new File(".env"), key);
-        if (value != null && !value.isEmpty()) {
-            return value.trim();
-        }
-
-        value = readFromDotEnv(new File(System.getProperty("user.home"), ".env"), key);
-        if (value != null && !value.isEmpty()) {
-            return value.trim();
-        }
-        return defaultValue;
-    }
-
-    private static String readFromDotEnv(File file, String key) {
-        if (!file.exists()) {
-            return null;
-        }
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty() || line.startsWith("#")) {
-                    continue;
-                }
-                int equalsIndex = line.indexOf('=');
-                if (equalsIndex <= 0) {
-                    continue;
-                }
-                String candidateKey = line.substring(0, equalsIndex).trim();
-                if (!key.equals(candidateKey)) {
-                    continue;
-                }
-                return stripOptionalQuotes(line.substring(equalsIndex + 1).trim());
-            }
-        } catch (IOException ignored) {
-            return null;
-        }
-        return null;
-    }
-
-    private static String stripOptionalQuotes(String value) {
-        if (value.length() >= 2) {
-            char first = value.charAt(0);
-            char last = value.charAt(value.length() - 1);
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
-                return value.substring(1, value.length() - 1);
-            }
-        }
-        return value;
-    }
-
     public String getProvider() {
         return provider;
     }
@@ -334,7 +283,7 @@ public class EmbeddingClient {
         return model;
     }
 
-    /** 当前实际生效的输入字符上限（受 EMBEDDING_MAX_INPUT_CHARS 控制）。 */
+    /** 当前实际生效的输入字符上限（受 <供应商>_EMBEDDING_MAX_INPUT_CHARS 控制）。 */
     public int getMaxInputChars() {
         return maxInputChars;
     }

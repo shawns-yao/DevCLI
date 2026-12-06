@@ -66,69 +66,36 @@ final class CliSettings {
         if (permissions == null) {
             return com.devcli.policy.PermissionRuleSet.EMPTY;
         }
-        try {
-            com.devcli.policy.PermissionRuleSet parsed = com.devcli.policy.PermissionRuleSet.parse(
-                    permissions.getHardDeny(), permissions.getSoftDeny(),
-                    permissions.getAllow(), permissions.getEnvironment());
-            return parsed;
-        } catch (IllegalArgumentException invalid) {
-            System.err.println("⚠️ 权限规则非法，已按无规则处理: " + invalid.getMessage());
-            System.err.println("   请检查 ~/.devcli/config.json 的 permissions."
-                    + "hard_deny / soft_deny / allow / environment。");
-            return com.devcli.policy.PermissionRuleSet.EMPTY;
-        }
+        return com.devcli.policy.PermissionRuleSet.parse(
+                permissions.getHardDeny(), permissions.getSoftDeny(),
+                permissions.getAllow(), permissions.getEnvironment());
     }
 
     /**
-     * 启动权限模式：读 {@code permissions.defaultMode}，缺省为 {@link PermissionMode#DEFAULT}。
+     * 启动权限模式：读 {@code permissions.defaultMode}，缺省为 {@link PermissionMode#AUTO}。
      *
-     * <p>非法值显式拒绝并回落到 {@code default}，与规则层的处理方式一致——一个写错的模式名
-     * 若被静默忽略，用户会以为自己已经切到了更严格的模式。</p>
+     * <p>非法配置直接报告错误，不静默改变用户的权限策略。</p>
      */
     static PermissionMode startupPermissionMode(DevCliConfig config) {
         DevCliConfig.PermissionsConfig permissions = config == null ? null : config.getPermissions();
         if (permissions == null) {
-            return PermissionMode.DEFAULT;
+            return PermissionMode.AUTO;
         }
-        try {
-            return PermissionMode.parse(permissions.getDefaultMode());
-        } catch (IllegalArgumentException invalid) {
-            System.err.println("⚠️ 权限模式非法，已回落到 default: " + invalid.getMessage());
-            System.err.println("   请检查 ~/.devcli/config.json 的 permissions.defaultMode。");
-            return PermissionMode.DEFAULT;
-        }
-    }
-
-    /**
-     * 本轮执行期间是否完全不会弹出审批。
-     *
-     * <p>只有这个条件成立时，主 LineReader 才能与执行并发读取终端——审批读取器和队列读取器
-     * 同时抢 stdin 会让输入错乱。</p>
-     *
-     * <p>{@code dontAsk} 把未决动作收口为拒绝，不会弹；{@code bypassPermissions} 放行未决动作，
-     * 但 {@code soft_deny} 仍然会询问。其余模式都可能弹出审批。</p>
-     */
-    static boolean neverPrompts(PermissionMode mode,
-                                com.devcli.policy.PermissionRuleSet rules) {
-        return switch (mode.askPolicy()) {
-            case DENY -> true;
-            case ALLOW -> rules == null || rules.softDeny().isEmpty();
-            default -> false;
-        };
+        return PermissionMode.parse(permissions.getDefaultMode());
     }
 
     /**
      * 装配权限分类器。
      *
      * <p>装配失败返回 {@code null} 并告警，而不是让启动失败：分类器缺失只影响 {@code auto} 模式
-     * （该模式下未决动作失败关闭），不该阻塞其余功能。</p>
+     * （该模式下未决动作需单次确认），不该阻塞其余功能。</p>
      */
     static com.devcli.hitl.PermissionClassifier permissionClassifier(
             AtomicReference<LlmClient> llmClientRef) {
         try {
             return com.devcli.hitl.LlmPermissionClassifier.createDefault(llmClientRef::get);
         } catch (RuntimeException failure) {
-            System.err.println("⚠️ 权限分类器装配失败，auto 模式下未决动作将按拒绝处理: " + failure.getMessage());
+            System.err.println("⚠️ 权限分类器装配失败，未决动作需要单次确认: " + failure.getMessage());
             return null;
         }
     }

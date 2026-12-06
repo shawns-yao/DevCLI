@@ -31,8 +31,6 @@ public class HitlToolRegistry extends ToolRegistry {
     private com.devcli.config.ProjectPermissionsStore projectPermissions;
     private String permissionProject;
     private java.nio.file.Path permissionRoot;
-    private java.util.concurrent.atomic.AtomicInteger consecutiveBlocks = new java.util.concurrent.atomic.AtomicInteger();
-    private java.util.concurrent.atomic.AtomicInteger totalBlocks = new java.util.concurrent.atomic.AtomicInteger();
 
     public HitlToolRegistry withProjectPermissions(com.devcli.config.ProjectPermissionsStore store, String project) {
         projectPermissions = store;
@@ -71,8 +69,7 @@ public class HitlToolRegistry extends ToolRegistry {
     /**
      * 权限分类器；{@code null} 表示未装配。
      *
-     * <p>未装配时 {@code auto} 不会放行任何未决动作——它会拒绝并计入连续失败，
-     * 达到阈值后回落到 {@code default}。判定链上「拿不到答案」只能收紧，不能放宽。</p>
+     * <p>未装配时未决动作转为单次确认；无审批通道则拒绝。</p>
      */
     private volatile PermissionClassifier permissionClassifier;
     /**
@@ -85,24 +82,26 @@ public class HitlToolRegistry extends ToolRegistry {
      */
     private volatile java.util.function.Supplier<String> trustedIntentContext =
             () -> TrustedIntentContext.render(java.util.List.of());
-    /** 分类器连续失败次数：成功一次即归零，达阈值后退出 {@code auto} 模式。 */
-    private java.util.concurrent.atomic.AtomicInteger classifierFailures =
-            new java.util.concurrent.atomic.AtomicInteger();
-    private final int classifierFailureThreshold = ConfigResolver.intValue(
-            "devcli.permission.classifier.failure.threshold",
-            "DEVCLI_PERMISSION_CLASSIFIER_FAILURE_THRESHOLD", 3, 1, 100);
     /** 审批判定所需的路径能力：策略边界解析 + 项目相对键。 */
-    private final ApprovalGate.PathScope approvalPathScope = new ApprovalGate.PathScope() {
+    private final ApprovalGate.PathScope approvalPathScope = new ApprovalPaths(this);
+
+    private static final class ApprovalPaths implements ApprovalGate.PathScope {
+        private final HitlToolRegistry registry;
+
+        private ApprovalPaths(HitlToolRegistry registry) {
+            this.registry = registry;
+        }
+
         @Override
         public java.nio.file.Path resolve(String path) {
-            return resolveSafePath(path);
+            return registry.resolveSafePath(path);
         }
 
         @Override
         public String relativeKey(String path) {
-            return projectRelativePathOrNull(path);
+            return registry.projectRelativePathOrNull(path);
         }
-    };
+    }
 
     public HitlToolRegistry(HitlHandler hitlHandler) {
         this(hitlHandler, new ReentrantLock(true));
@@ -125,12 +124,7 @@ public class HitlToolRegistry extends ToolRegistry {
      */
     public HitlToolRegistry withPermissionMode(PermissionMode mode) {
         PermissionMode effective = mode == null ? PermissionMode.DEFAULT : mode;
-        PermissionMode previous = this.permissionMode.getAndSet(effective);
-        if (previous != effective) {
-            classifierFailures.set(0);
-            consecutiveBlocks.set(0);
-            totalBlocks.set(0);
-        }
+        this.permissionMode.set(effective);
         return this;
     }
 
@@ -142,8 +136,7 @@ public class HitlToolRegistry extends ToolRegistry {
     /**
      * 装配权限分类器，供 {@code auto} 模式使用。
      *
-     * <p>启动时装配一次。不装配也能切到 {@code auto}，但该模式下未决动作会拒绝并计入连续失败——
-     * 缺一个判定来源只能收紧，不能放宽。</p>
+     * <p>未装配时仅对未决动作请求人工确认，不改变会话模式。</p>
      */
     public HitlToolRegistry withPermissionClassifier(PermissionClassifier classifier) {
         this.permissionClassifier = classifier;
@@ -183,16 +176,12 @@ public class HitlToolRegistry extends ToolRegistry {
     private HitlToolRegistry(HitlHandler hitlHandler,
                              ResourceLeaseMaintenance maintenance,
                              ReentrantLock approvalLock,
-                             java.util.concurrent.atomic.AtomicReference<PermissionMode> sharedMode,
-                             java.util.concurrent.atomic.AtomicInteger sharedClassifierFailures) {
+                             java.util.concurrent.atomic.AtomicReference<PermissionMode> sharedMode) {
         super(maintenance);
         this.hitlHandler = hitlHandler;
         this.approvalLock = approvalLock;
         if (sharedMode != null) {
             this.permissionMode = sharedMode;
-        }
-        if (sharedClassifierFailures != null) {
-            this.classifierFailures = sharedClassifierFailures;
         }
     }
 
@@ -205,9 +194,8 @@ public class HitlToolRegistry extends ToolRegistry {
     protected ToolOutput reviewToolApproval(ToolExecutionPipeline.Context context, ToolExecutionPipeline.Chain chain) {
         String name = context.name();
         boolean approvalRequired = requiresApproval(name);
-        boolean command = toolEffect(name) == ToolEffect.HOST_PROCESS;
-        boolean host = command && commandRunsWithoutIsolation(context);
-        if (command) context.putAttribute("approval.project", getProjectPath());
+        boolean host = toolEffect(name) == ToolEffect.HOST_PROCESS && commandExecutesOnHost();
+        if (host) context.putAttribute("approval.project", getProjectPath());
         ApprovalGate.Result gate = ApprovalGate.decide(name, parsedArgumentsOf(context), currentTaskGrant(), approvalPathScope);
         if (gate.decision() == ApprovalGate.Decision.DENY) return denyPolicy(context, gate.reason());
 
@@ -242,20 +230,12 @@ public class HitlToolRegistry extends ToolRegistry {
         }
         if (mcpToolRequiresPerCallApproval(name)) return askOrDeny(context, chain, mcpToolApprovalNotice(name));
         if (rules.outcome() == PermissionEvaluator.Outcome.SOFT_DENY) return askOrDeny(context, chain, rules.reason());
-        if (host && currentToolAccessScope() == com.devcli.tool.ToolContract.ToolAccessScope.FULL) {
-            return askOrDeny(context, chain,
-                    "此命令将脱离沙箱，在真实项目和主机权限下执行；文件、网络不再受沙箱约束，必须本次人工批准。");
-        }
         if (host && !trustedProject()) {
             return askOrDeny(context, chain, "当前项目尚未信任，主机命令仅允许本次确认。构建脚本可能执行任意主机代码。");
         }
         if (authorized) {
             context.putAttribute(PIPELINE_APPROVAL_SOURCE, allowedByRules ? "permission_rule" : "task_grant");
             hitlHandler.onTaskGrantAllow(name, allowedByRules ? rules.reason() : gate.reason());
-            return chain.proceed(context);
-        }
-        if (command && !host) {
-            context.putAttribute(PIPELINE_APPROVAL_SOURCE, "sandbox");
             return chain.proceed(context);
         }
         if (!approvalRequired) return chain.proceed(context);
@@ -272,7 +252,7 @@ public class HitlToolRegistry extends ToolRegistry {
                 return askOrDeny(context, chain, incomplete.getMessage());
             }
         }
-        if (hitlHandler.isApprovedAllByTool(name) || hitlHandler.isApprovedAllByServer(ApprovalPolicy.mcpServerName(name))) {
+        if (hitlHandler.isApprovedAllByTool(name)) {
             context.putAttribute(PIPELINE_APPROVAL_SOURCE, "hitl_reused");
             return chain.proceed(context);
         }
@@ -327,7 +307,7 @@ public class HitlToolRegistry extends ToolRegistry {
             return askOrDeny(context, chain, null);
         }
         if (classifier == null) {
-            return denyByClassifierFailure(context, "权限分类器未装配");
+            return askOrDeny(context, chain, "权限分类器未装配，请确认本次操作。");
         }
         long remainingNanos = context.executionContext().remainingNanos();
         long classifierBudgetNanos = TimeUnit.MILLISECONDS.toNanos(
@@ -335,7 +315,7 @@ public class HitlToolRegistry extends ToolRegistry {
         if (remainingNanos != Long.MAX_VALUE
                 && classifierBudgetNanos > 0L
                 && remainingNanos < classifierBudgetNanos) {
-            return denyByClassifierFailure(context,
+            return askOrDeny(context, chain,
                     "工具剩余时间不足以覆盖权限分类器超时预算，未启动分类器请求；"
                             + "可调小 devcli.permission.classifier.timeout.seconds"
                             + "（当前分类器预算 " + TimeUnit.NANOSECONDS.toSeconds(classifierBudgetNanos)
@@ -347,51 +327,25 @@ public class HitlToolRegistry extends ToolRegistry {
                     context.name(), context.argumentsJson(), getProjectPath(),
                     currentPermissionMode().id(), context.attribute("approval.trusted.intent", String.class), classifierRules(context.name())));
         } catch (java.io.IOException failure) {
-            return denyByClassifierFailure(context, failure.getMessage());
+            if (Thread.currentThread().isInterrupted() || context.executionContext().isCancelled()) {
+                return ToolOutput.cancelled("权限分类已取消，未执行");
+            }
+            return askOrDeny(context, chain, "权限分类失败，请确认本次操作：" + failure.getMessage());
         }
-        classifierFailures.set(0);
-        if (verdict.block()) {
+        if (verdict.decision() == PermissionClassifier.Decision.ASK) {
+            return askOrDeny(context, chain, "权限分类需要确认：" + verdict.reason());
+        }
+        if (verdict.decision() == PermissionClassifier.Decision.DENY) {
             recordToolAudit(AuditLog.AuditEntry.denyByPolicy(context.name(), context.argumentsJson(),
                     "分类器阻止：" + verdict.reason(), 0L), context);
-            int consecutive = consecutiveBlocks.incrementAndGet();
-            int total = totalBlocks.incrementAndGet();
-            if (consecutive >= 3 || total >= 20) {
-                permissionMode.set(PermissionMode.DEFAULT);
-                return askOrDeny(context, chain, "auto 已连续拦截 " + consecutive + " 次、累计拦截 " + total
-                        + " 次，已切换 default；请确认当前操作。分类器理由：" + verdict.reason());
-            }
             return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED,
-                    "[分类器] 已阻止：" + verdict.reason() + "；改用 /mode default 可恢复逐个询问");
+                    "[分类器] 已阻止：" + verdict.reason());
         }
-        consecutiveBlocks.set(0);
         context.putAttribute(PIPELINE_APPROVAL_SOURCE, "permission_classifier");
         if (hitlHandler != null) {
             hitlHandler.onTaskGrantAllow(context.name(), "分类器放行：" + verdict.reason());
         }
         return chain.proceed(context);
-    }
-
-    /**
-     * 分类器调用失败时的收口。
-     *
-     * <p>失败一律按拒绝处理，绝不猜测。连续失败达阈值后退出 {@code auto} 并回落 {@code default}：
-     * 退出提示挂在这次拒绝的消息里，用户必然看到；状态栏的模式位会同步变化，不需要额外的提示通道
-     * （{@code hitl} 包不得依赖 {@code render}，也没有面向用户的通用通知接口）。</p>
-     */
-    private ToolOutput denyByClassifierFailure(ToolExecutionPipeline.Context context, String detail) {
-        String reason = detail == null || detail.isBlank() ? "分类器不可用" : detail;
-        int failures = classifierFailures.incrementAndGet();
-        String exitNotice = "";
-        if (failures >= classifierFailureThreshold) {
-            permissionMode.set(PermissionMode.DEFAULT);
-            classifierFailures.set(0);
-            exitNotice = "；分类器已连续失败 " + failures + " 次，已退出 auto 模式并回落 default，"
-                    + "后续动作恢复逐个询问";
-        }
-        recordToolAudit(AuditLog.AuditEntry.denyByPolicy(context.name(), context.argumentsJson(),
-                "分类器失败：" + reason, 0L), context);
-        return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED,
-                "[分类器] 已拒绝：" + reason + exitNotice);
     }
 
     @Override
@@ -439,7 +393,7 @@ public class HitlToolRegistry extends ToolRegistry {
     protected com.devcli.policy.SensitiveContentPolicy.Decision reviewSensitiveContent(
             String tool, com.devcli.policy.SensitiveContentPolicy.Inspection inspection,
             String purpose, String target, boolean redactionAllowed) {
-        if (!hitlHandler.isEnabled()) {
+        if (!hitlHandler.isEnabled() || !currentPermissionMode().denyReason().isEmpty()) {
             return com.devcli.policy.SensitiveContentPolicy.Decision.REJECT;
         }
         ApprovalResult result;
@@ -479,14 +433,12 @@ public class HitlToolRegistry extends ToolRegistry {
         boolean definitionReview = mcpDefinitionNeedsApproval(context);
         if (definitionReview) request = ApprovalRequest.mcpDefinition(
                 context.name(), originalArguments, approvalId, sensitiveNotice);
-        boolean command = toolEffect(context.name()) == ToolEffect.HOST_PROCESS;
-        String approvedProject = context.attribute("approval.project", String.class);
-        boolean host = command && commandRunsWithoutIsolation(context);
+        boolean host = toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost();
         if (host) {
             String rule = trustedProject() && sensitiveNotice == null
                     ? com.devcli.policy.CommandPermissionRules.suggestedRule(parsedArgumentsOf(context).path("command").asText()) : null;
             var display = ((com.fasterxml.jackson.databind.node.ObjectNode) parsedArgumentsOf(context)).deepCopy();
-            display.put("working_directory", getProjectPath());
+            display.put("working_directory", resolveSafePath(display.path("cwd").asText(".")).toString());
             request = ApprovalRequest.hostCommand(display.toString(), approvalId, sensitiveNotice, rule);
         }
         boolean incompleteIntent = Boolean.TRUE.equals(context.attribute("approval.intent.incomplete", Boolean.class));
@@ -548,42 +500,8 @@ public class HitlToolRegistry extends ToolRegistry {
                     "[HITL] 操作已被跳过");
         }
 
-        String effectiveArguments = result.effectiveArguments(originalArguments);
-        if (!effectiveArguments.equals(originalArguments)) {
-            if (context.attribute("content.reviewed.arguments", String.class) != null) {
-                return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED,
-                        "已审查的敏感参数发生变化，请重新发起调用并审批");
-            }
-            if (("web_fetch".equals(context.name()) || "web_search".equals(context.name())
-                    || context.name().startsWith("mcp__"))) {
-                return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED,
-                        "外发参数修改后需要重新提交内容审查");
-            }
-            if (context.attribute(DeleteFilesTool.PLAN_ATTRIBUTE, DeleteFilesTool.Plan.class) != null
-                    || ("execute_command".equals(context.name())
-                    && (CommandGuard.containsDeletion(originalArguments)
-                    || CommandGuard.containsDeletion(effectiveArguments)))) {
-                return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED,
-                        "删除相关参数已改变，请重新发起工具调用，以重新展示范围并审批");
-            }
-            ToolOutput validationError = validateToolArguments(context.name(), effectiveArguments);
-            if (validationError != null) {
-                return validationError;
-            }
-            validationError = validateToolSemantics(context.name(), effectiveArguments);
-            if (validationError != null) {
-                return validationError;
-            }
-            context.replaceArguments(effectiveArguments);
-            if (command && host != commandRunsWithoutIsolation(context)) {
-                return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED, "执行环境已改变，请重新提交命令以展示沙箱边界并审批");
-            }
-            ToolOutput commandDenial = validateCommandRequest(context);
-            if (commandDenial != null) return commandDenial;
-        }
         context.putAttribute(PIPELINE_APPROVAL_ID, approvalId);
         context.putAttribute(PIPELINE_APPROVAL_SOURCE, AuditLog.APPROVER_HITL);
-        if (command) context.putAttribute("approval.project", approvedProject);
         if (definitionReview) acknowledgeMcpDefinition(context);
         return chain.proceed(context);
     }
@@ -594,22 +512,13 @@ public class HitlToolRegistry extends ToolRegistry {
 
     @Override
     protected ToolRegistry createProjectForkRegistry(ResourceLeaseMaintenance maintenance) {
-        return new HitlToolRegistry(hitlHandler, maintenance, approvalLock, permissionMode,
-                classifierFailures)
-                .shareBlocks(consecutiveBlocks, totalBlocks)
+        return new HitlToolRegistry(hitlHandler, maintenance, approvalLock, permissionMode)
                 .inheritProjectPermissions(this)
                 .withPermissionRules(permissionRules)
                 .withPermissionClassifier(permissionClassifier)
                 // fork 属于同一个会话，历史来源与根注册表相同：不传递会让 fork 内的分类器
                 // 看不到任何用户意图，同一动作在主注册表被放行、在 fork 里被阻止。
                 .withTrustedIntentContext(trustedIntentContext);
-    }
-
-    private HitlToolRegistry shareBlocks(java.util.concurrent.atomic.AtomicInteger consecutive,
-                                         java.util.concurrent.atomic.AtomicInteger total) {
-        consecutiveBlocks = consecutive;
-        totalBlocks = total;
-        return this;
     }
 
     private HitlToolRegistry inheritProjectPermissions(HitlToolRegistry parent) {

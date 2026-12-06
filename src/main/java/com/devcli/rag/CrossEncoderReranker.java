@@ -1,5 +1,7 @@
 package com.devcli.rag;
 
+import com.devcli.config.ModelEnvironment;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -12,9 +14,6 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
 
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -49,13 +48,19 @@ public class CrossEncoderReranker implements CodeReranker {
     private static final long COOLDOWN_PERIOD_MS = 5 * 60 * 1000; // 5 分钟冷却期
 
     public CrossEncoderReranker() {
-        this(parseBoolean(getEnv("RERANK_ENABLED", "true")),
-                getEnv("RERANK_PROVIDER", "openai"),
-                getEnv("RERANK_MODEL", DEFAULT_MODEL),
-                getEnv("RERANK_BASE_URL", DEFAULT_BASE_URL),
-                getEnv("RERANK_API_KEY", ""),
-                parsePositiveInt(getEnv("RERANK_MAX_INPUT_CHARS", ""), DEFAULT_MAX_INPUT_CHARS),
-                parsePositiveInt(getEnv("RERANK_CANDIDATE_LIMIT", ""), DEFAULT_CANDIDATE_LIMIT));
+        this(ModelEnvironment.active(ModelEnvironment.Purpose.RERANK));
+    }
+
+    private CrossEncoderReranker(ModelEnvironment.Endpoint endpoint) {
+        this(endpoint == null || parseBoolean(endpoint.value("ENABLED", "true")),
+                endpoint == null ? "openai" : endpoint.value("PROVIDER", "openai"),
+                endpoint == null ? DEFAULT_MODEL : endpoint.required("MODEL"),
+                endpoint == null ? DEFAULT_BASE_URL : endpoint.required("BASE_URL"),
+                endpoint == null ? "" : endpoint.value("API_KEY", ""),
+                endpoint == null ? DEFAULT_MAX_INPUT_CHARS
+                        : parsePositiveInt(endpoint.value("MAX_INPUT_CHARS", ""), DEFAULT_MAX_INPUT_CHARS),
+                endpoint == null ? DEFAULT_CANDIDATE_LIMIT
+                        : parsePositiveInt(endpoint.value("CANDIDATE_LIMIT", ""), DEFAULT_CANDIDATE_LIMIT));
     }
 
     CrossEncoderReranker(boolean enabled,
@@ -198,63 +203,6 @@ public class CrossEncoderReranker implements CodeReranker {
     private static String trimTrailingSlash(String value) {
         while (value.endsWith("/")) {
             value = value.substring(0, value.length() - 1);
-        }
-        return value;
-    }
-
-    private static String getEnv(String key, String defaultValue) {
-        String value = System.getProperty(key);
-        if (value != null && !value.isBlank()) {
-            return value.trim();
-        }
-        value = System.getenv(key);
-        if (value != null && !value.isBlank()) {
-            return value.trim();
-        }
-        value = readFromDotEnv(new File(".env"), key);
-        if (value != null && !value.isBlank()) {
-            return value.trim();
-        }
-        value = readFromDotEnv(new File(System.getProperty("user.home"), ".env"), key);
-        if (value != null && !value.isBlank()) {
-            return value.trim();
-        }
-        return defaultValue;
-    }
-
-    private static String readFromDotEnv(File file, String key) {
-        if (!file.exists()) {
-            return null;
-        }
-        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty() || line.startsWith("#")) {
-                    continue;
-                }
-                int equalsIndex = line.indexOf('=');
-                if (equalsIndex <= 0) {
-                    continue;
-                }
-                String candidateKey = line.substring(0, equalsIndex).trim();
-                if (key.equals(candidateKey)) {
-                    return stripOptionalQuotes(line.substring(equalsIndex + 1).trim());
-                }
-            }
-        } catch (IOException ignored) {
-            return null;
-        }
-        return null;
-    }
-
-    private static String stripOptionalQuotes(String value) {
-        if (value.length() >= 2) {
-            char first = value.charAt(0);
-            char last = value.charAt(value.length() - 1);
-            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
-                return value.substring(1, value.length() - 1);
-            }
         }
         return value;
     }

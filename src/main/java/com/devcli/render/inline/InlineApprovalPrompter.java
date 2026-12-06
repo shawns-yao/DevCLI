@@ -1,7 +1,5 @@
 package com.devcli.render.inline;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.devcli.hitl.ApprovalPolicy;
 import com.devcli.hitl.ApprovalRequest;
 import com.devcli.hitl.ApprovalResult;
 import com.devcli.util.AnsiStyle;
@@ -20,15 +18,14 @@ import java.nio.charset.StandardCharsets;
 /**
  * Inline 形态的 HITL 审批提示。
  *
- * <p>主菜单选项 {@code y / a / n / s / m} 通过 raw mode 单字符读取（不需要回车），
- * 后续输入（拒绝原因、新参数 JSON）回退到 {@code BufferedReader.readLine}。
+ * <p>主菜单选项 {@code y / a / n / s} 通过 raw mode 单字符读取（不需要回车），
+ * 后续输入（拒绝原因）回退到 {@code BufferedReader.readLine}。
  *
  * <p>有意保持和 {@link com.devcli.render.PlainRenderer#promptApproval} 一致的语义；
  * 只是首选项交互更紧凑。
  */
 public final class InlineApprovalPrompter {
 
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_ATTEMPTS = 5;
 
     private final PrintStream out;
@@ -73,8 +70,8 @@ public final class InlineApprovalPrompter {
                     ? "[y] 单次允许原文  [r] 脱敏后继续  [n/Enter] 拒绝"
                     : "[y] 单次允许原文  [n/Enter] 拒绝")
                     : sensitive
-                    ? AnsiStyle.subtle("[y] approve  [n] reject  [s] skip  [m] modify")
-                    : AnsiStyle.subtle("[y] approve  [a] all  [n] reject  [s] skip  [m] modify");
+                    ? AnsiStyle.subtle("[y] approve  [n] reject  [s] skip")
+                    : AnsiStyle.subtle("[y] approve  [a] all  [n] reject  [s] skip");
             if (lineReader != null) out.println(optionsLine);
             else out.print("> " + optionsLine + " ");
             out.flush();
@@ -103,22 +100,16 @@ public final class InlineApprovalPrompter {
                 }
                 case 'a' -> {
                     if (sensitive) {
-                        out.println(AnsiStyle.subtle("  敏感操作不支持全部放行，请选 y/n/s/m"));
+                        out.println(AnsiStyle.subtle("  敏感操作不支持全部放行，请选 y/n/s"));
                         continue;
                     }
-                    return promptApproveAllScope(request);
+                    return ApprovalResult.approveAll();
                 }
                 case 'n' -> {
                     return ApprovalResult.reject(promptForReason());
                 }
                 case 's' -> {
                     return ApprovalResult.skip();
-                }
-                case 'm' -> {
-                    ApprovalResult modified = promptForModifiedArgs(request);
-                    if (modified != null) {
-                        return modified;
-                    }
                 }
                 default -> out.println(AnsiStyle.subtle("  ❓ 未识别按键 '" + ch + "'，重新选择"));
             }
@@ -166,30 +157,6 @@ public final class InlineApprovalPrompter {
         }
     }
 
-    private ApprovalResult promptApproveAllScope(ApprovalRequest request) {
-        String mcpServer = ApprovalPolicy.mcpServerName(request.toolName());
-        if (mcpServer == null || mcpServer.isBlank()) {
-            out.println(AnsiStyle.subtle("  已批准，后续 " + request.toolName() + " 自动通过"));
-            return ApprovalResult.approveAll();
-        }
-        out.println("  全部放行范围 [tool/Enter] 仅本工具  [server] 整个 MCP server " + mcpServer);
-        out.print("> ");
-        out.flush();
-        String scope;
-        try {
-            scope = readFollowUpLine();
-        } catch (IOException e) {
-            scope = "";
-        }
-        String n = scope == null ? "" : scope.trim().toLowerCase();
-        if ("server".equals(n) || "s".equals(n)) {
-            out.println(AnsiStyle.subtle("  已批准 server 范围"));
-            return ApprovalResult.approveAllByServer();
-        }
-        out.println(AnsiStyle.subtle("  已批准 tool 范围"));
-        return ApprovalResult.approveAll();
-    }
-
     private String readFollowUpLine() throws IOException {
         if (lineReader == null) {
             return stdinReader.readLine();
@@ -201,27 +168,4 @@ public final class InlineApprovalPrompter {
         }
     }
 
-    private ApprovalResult promptForModifiedArgs(ApprovalRequest request) {
-        out.println("  当前参数: " + request.arguments());
-        out.print("  修改后的 JSON（空行 = 保留原参数）: ");
-        out.flush();
-        String modified;
-        try {
-            modified = readFollowUpLine();
-        } catch (IOException e) {
-            return null;
-        }
-        if (modified == null || modified.isBlank()) {
-            out.println(AnsiStyle.subtle("  保留原参数"));
-            return ApprovalResult.approve();
-        }
-        String trimmed = modified.trim();
-        try {
-            JSON.readTree(trimmed);
-        } catch (Exception e) {
-            out.println(AnsiStyle.subtle("  ❌ 非法 JSON: " + e.getMessage()));
-            return null;
-        }
-        return ApprovalResult.modify(trimmed);
-    }
 }

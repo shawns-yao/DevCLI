@@ -648,7 +648,6 @@ public class ConversationHistoryCompactor {
                 retainedMessages,
                 summary.length(),
                 runtimeState.loadedSkills(),
-                runtimeState.ragEpoch(),
                 runtimeState.mcpToolSnapshot(),
                 runtimeState.postCompactRestoreEnabled(),
                 finalization.protectedConstraints(),

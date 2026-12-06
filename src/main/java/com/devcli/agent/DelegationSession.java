@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -192,7 +193,7 @@ final class DelegationSession implements DelegateTaskTool.Handler {
         if (!state.reserve(id)) {
             return ToolOutput.rejected(ToolErrorCode.RESOURCE_CONFLICT, "子任务正在执行或后台委派容量已满");
         }
-        // 单会话派出量配额。放在全部前置检查之后，只统计真正开始执行的委派。
+        // 单会话派出量配额在通过准入后预留，后台入队失败时归还。
         // 真实总量由父子共享的 Token 与轮数预算控制，该配额的作用是让「委派是有限资源」
         // 对模型成为确定信号，而不是承担实际限流。详见 ADR 0010。
         int spawnIndex = spawnCounter.incrementAndGet();
@@ -203,24 +204,34 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                     "本次会话委派额度已用尽（上限 " + maxSpawnsPerSession
                             + " 次），请由主 Agent 用现有工具直接完成剩余工作。", false), "blocked");
         }
-        events.emit(new RunEvent.CustomMessage("delegation.started", "子任务开始",
-                Map.of("child_id", id, "report_id", id, "role", role,
+        Map<String, String> lifecycle = Map.of("child_id", id, "report_id", id, "role", role,
                         "spawn_index", String.valueOf(spawnIndex),
-                        "spawn_limit", String.valueOf(maxSpawnsPerSession))));
+                        "spawn_limit", String.valueOf(maxSpawnsPerSession));
         if (Boolean.parseBoolean(arguments.getOrDefault("run_in_background", "false"))) {
             ToolRegistry base = null;
             try {
                 base = parent.forkForProject(Path.of(parent.getProjectPath()));
                 if (base instanceof com.devcli.hitl.HitlToolRegistry approvals) approvals.freezeTrustedIntentContext();
+                RunEventSink progressEvents = event -> {
+                    if (event instanceof RunEvent.AgentEvent child
+                            && (child.event() instanceof RunEvent.ExecutionStateChanged
+                            || child.event() instanceof RunEvent.ToolResultRecorded)) {
+                        state.markProgress(id);
+                    }
+                    events.emit(event);
+                };
                 DelegationSession background = new DelegationSession(base, modelResolver, parentBudget,
-                        systemPrompt, events, spawnCounter, state);
+                        systemPrompt, progressEvents, spawnCounter, state);
                 ToolRegistry frozenBase = base;
                 Map<String, String> frozenArguments = arguments;
-                ObjectNode running = JSON.createObjectNode().put("child_id", id).put("report_id", id)
-                        .put("status", "running").put("role", role).put("summary", "子任务已在后台启动")
+                ObjectNode queued = JSON.createObjectNode().put("child_id", id).put("report_id", id)
+                        .put("status", "queued").put("role", role).put("summary", "子任务正在排队")
                         .put("patch_status", "NOT_APPLIED").put("knowledge_outcome", "NONE");
-                appendRequestMetadata(running, arguments);
-                state.saveReport(id, serializeReport(running));
+                appendRequestMetadata(queued, arguments);
+                state.markQueued(id);
+                state.saveReport(id, serializeReport(queued));
+                String accepted = state.report(id);
+                events.emit(new RunEvent.CustomMessage("delegation.queued", "子任务排队", lifecycle));
                 CancellationToken backgroundToken = state.token(id);
                 state.launch(id, context.cancellationToken(), token -> {
                     RunContext previous = CancellationContext.bind(null);
@@ -229,11 +240,20 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                                  run.cancellationToken().cancel(c.reason(), c.message()))) {
                         ToolExecutionContext childContext = new ToolExecutionContext(id, token,
                                 context.startedAtNanos(), context.deadlineNanos());
-                        return background.executeAccepted(id, role, frozenArguments, childContext,
+                        if (childContext.remainingNanos() == 0) {
+                            token.cancel(CancellationToken.Reason.TIMEOUT, "后台子任务超过执行期限");
+                        }
+                        if (!childContext.isCancelled()) {
+                            ObjectNode running = queued.deepCopy().put("status", "running").put("summary", "子任务已在后台启动");
+                            state.markStarted(id, serializeReport(running));
+                            events.emit(new RunEvent.CustomMessage("delegation.started", "子任务开始", lifecycle));
+                        }
+                        background.executeAccepted(id, role, frozenArguments, childContext,
                                 budget, upstreamSnapshot, resumed);
                     } catch (Exception e) {
-                        return background.reportFailure(id, ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
+                        ToolOutput failed = background.reportFailure(id, ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
                                 "后台子任务失败: " + e.getMessage(), false), "failed");
+                        background.emitCompletion(id, role, failed);
                     } finally {
                         CancellationContext.restore(previous);
                     }
@@ -241,18 +261,23 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                 java.util.concurrent.CompletableFuture.delayedExecutor(context.remainingNanos(),
                         java.util.concurrent.TimeUnit.NANOSECONDS).execute(() -> backgroundToken.cancel(
                                 CancellationToken.Reason.TIMEOUT, "后台子任务超过执行期限"));
-                // 启动结果使用独立快照，快速完成的子任务不会被 running 状态覆盖。
-                return ToolOutput.success(serializeReport(running));
+                return ToolOutput.success(accepted);
             } catch (Exception e) {
                 if (base != null) base.close();
+                spawnCounter.decrementAndGet();
+                ToolOutput result = e instanceof RejectedExecutionException
+                        ? reportFailure(id, ToolOutput.rejected(ToolErrorCode.RESOURCE_CONFLICT, "后台委派队列已满或已关闭"), "blocked")
+                        : reportFailure(id, ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
+                                "后台委派启动失败: " + e.getMessage(), false), "failed");
                 state.release(id);
-                return reportFailure(id, ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
-                        "后台委派启动失败: " + e.getMessage(), false), "failed");
+                emitCompletion(id, role, result);
+                return result;
             }
         }
         CancellationToken token = state.token(id);
         try (CancellationToken.Registration link = context.cancellationToken().onCancel(c ->
                 token.cancel(c.reason(), c.message()))) {
+            events.emit(new RunEvent.CustomMessage("delegation.started", "子任务开始", lifecycle));
             return executeAccepted(id, role, arguments, new ToolExecutionContext(context.invocationId(), token,
                     context.startedAtNanos(), context.deadlineNanos()), budget, upstreamSnapshot, resumed);
         } finally {
@@ -349,6 +374,7 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                         if (candidateReport != null && terminationUnconfirmed) {
                             candidateReport.put("resume_available", false).put("patch_status", "NOT_APPLIED");
                         } else if (candidateReport != null) {
+                            if (context.isTimedOut()) Thread.interrupted();
                             if (checkpoint != null) checkpoint.retainFailure(workspace, candidateReport);
                             String patchStatus = candidateReport.path("patch_status").asText();
                             if (!List.of("COMMIT_UNKNOWN", "ROLLBACK_INCOMPLETE").contains(patchStatus)) {
@@ -358,6 +384,9 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                                     state.savePatch(id, arguments, retained);
                                     candidateReport.put("resume_available", !state.find(id).history().isEmpty())
                                             .put("pending_patch_files", retained.changes().size());
+                                    if (!retained.changes().isEmpty() && candidateReport.path("resume_available").asBoolean()) {
+                                        candidateReport.put("next_step", "主 Agent 可用 resume_report_id 续接并核验候选补丁，或放弃应用");
+                                    }
                                 } catch (IOException e) {
                                     candidateReport.put("resume_available", false)
                                             .put("recovery_error", bounded(e.getMessage()));
@@ -379,9 +408,9 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                 }
             }
         } catch (CancellationException e) {
-            result = context.cancellation().map(c -> c.reason() == CancellationToken.Reason.TIMEOUT).orElse(false)
+            result = context.isTimedOut()
                     ? new ToolOutput(com.devcli.tool.ToolStatus.TIMEOUT, ToolErrorCode.TIMEOUT, false,
-                            "子任务超过执行期限，未应用未提交的修改", List.of(), List.of())
+                            "子任务超过执行期限", List.of(), List.of())
                     : ToolOutput.cancelled("子任务已取消，未应用未提交的修改");
         } catch (Exception e) {
             result = ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
@@ -392,7 +421,8 @@ final class DelegationSession implements DelegateTaskTool.Handler {
         if (!result.isSuccess() && candidateReport != null
                 && !result.text().contains("\"report_id\"")) {
             candidateReport.put("status", result.status() == com.devcli.tool.ToolStatus.CANCELLED
-                    ? "cancelled" : result.status() == com.devcli.tool.ToolStatus.TIMEOUT ? "timed_out" : "failed");
+                    ? "cancelled" : result.status() == com.devcli.tool.ToolStatus.TIMEOUT ? "partial" : "failed");
+            if (result.status() == com.devcli.tool.ToolStatus.TIMEOUT) candidateReport.put("stop_reason", "deadline");
             candidateReport.put("error", bounded(result.text()))
                     .put("error_code", result.errorCode().name())
                     .put("retryable", result.retryable());
@@ -407,40 +437,31 @@ final class DelegationSession implements DelegateTaskTool.Handler {
                     serializeReport(candidateReport), result.imageParts(), result.modifiedResources(), result.sideChannels());
         }
         result = ensureReport(id, result, arguments);
+        emitCompletion(id, role, result);
+        return result;
+    }
+
+    private void emitCompletion(String id, String role, ToolOutput result) {
         events.emit(new RunEvent.CustomMessage("delegation.completed", "子任务结束",
                 Map.of("child_id", id, "report_id", id, "role", role,
                         "status", result.status().name())));
-        return result;
     }
 
     @Override public ToolOutput control(Map<String, String> arguments, ToolExecutionContext context) {
         String id = arguments.getOrDefault("report_id", "");
         try {
             context.throwIfCancelled();
-            if ("cancel".equals(arguments.get("action"))) {
-                boolean requested = state.cancel(id);
-                String report = state.report(id);
-                if (report == null) return ToolOutput.error(ToolErrorCode.INVALID_ARGUMENTS, "委派报告不存在或已过期", false);
-                ObjectNode response = (ObjectNode) JSON.readTree(report);
-                response.put("cancel_requested", requested);
-                return ToolOutput.success(serializeReport(response));
-            }
-            if ("wait".equals(arguments.get("action"))) {
+            String action = arguments.get("action");
+            boolean requested = "cancel".equals(action) && state.cancel(id);
+            if ("wait".equals(action)) {
                 state.await(id, Math.max(0, Math.min(30,
                         Integer.parseInt(arguments.getOrDefault("wait_seconds", "30")))), context.cancellationToken());
             }
             context.throwIfCancelled();
-            String report = state.report(id);
-            if (report != null && !state.isActive(id)) {
-                ObjectNode terminal = (ObjectNode) JSON.readTree(report);
-                if ("running".equals(terminal.path("status").asText())) {
-                    terminal.put("status", "interrupted").put("error_code", ToolErrorCode.EXECUTION_FAILED.name())
-                            .put("summary", "子任务已经停止，未取得终态报告，请核对后续接或重新委派");
-                    report = serializeReport(terminal);
-                }
-            }
-            return report == null ? ToolOutput.error(ToolErrorCode.INVALID_ARGUMENTS, "委派报告不存在或已过期", false)
-                    : ToolOutput.success(report);
+            ObjectNode report = state.status(id);
+            if (report == null) return ToolOutput.error(ToolErrorCode.INVALID_ARGUMENTS, "委派报告不存在或已过期", false);
+            if ("cancel".equals(action)) report.put("cancel_requested", requested);
+            return ToolOutput.success(serializeReport(report));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return ToolOutput.cancelled("等待子任务时被中断");
@@ -484,10 +505,14 @@ final class DelegationSession implements DelegateTaskTool.Handler {
             ToolOutput output = ToolRegistry.runWithResultEvents(event -> events.emit(new RunEvent.AgentEvent(id, event)),
                     () -> workspace.toolRegistry().runWithToolAccess(ToolContract.ToolAccessScope.ISOLATED_PROJECT,
                             () -> workspace.toolRegistry().executeCommandOutput(request.command(), checkContext)));
-            if (output.status() == com.devcli.tool.ToolStatus.REJECTED) throw new IllegalStateException(output.text());
-            return new com.devcli.tool.command.CommandExecutionService.Result(output.isSuccess() ? 0 : -1,
-                    output.text(), output.status() == com.devcli.tool.ToolStatus.TIMEOUT,
-                    output.status() == com.devcli.tool.ToolStatus.CANCELLED);
+            if (output.status() == com.devcli.tool.ToolStatus.REJECTED
+                    || output.status() == com.devcli.tool.ToolStatus.ERROR) throw new IllegalStateException(output.text());
+            var command = output.sideChannels().stream()
+                    .filter(com.devcli.tool.CommandResultMetadata.class::isInstance)
+                    .map(com.devcli.tool.CommandResultMetadata.class::cast)
+                    .findFirst().orElseThrow(() -> new IllegalStateException(output.text()));
+            return new com.devcli.tool.command.CommandExecutionService.Result(command.exitCode(), output.text(),
+                    command.timedOut(), command.cancelled(), null, command.outputIncomplete());
         });
         PreReviewVerifier.Result check = verifier.verify(workspace.workspacePath(), id);
         report.put("hard_check", check.hardCheckExecuted() ? (check.passed() ? "PASSED" : "FAILED") : "NOT_SUPPORTED")
@@ -535,7 +560,7 @@ final class DelegationSession implements DelegateTaskTool.Handler {
         return result.isSuccess()
                 ? registerChildReport(id, result)
                 : reportFailure(id, result, result.status() == com.devcli.tool.ToolStatus.CANCELLED
-                        ? "cancelled" : result.status() == com.devcli.tool.ToolStatus.TIMEOUT ? "timed_out" : "failed");
+                        ? "cancelled" : result.status() == com.devcli.tool.ToolStatus.TIMEOUT ? "partial" : "failed");
     }
 
     private void appendRequestMetadata(ObjectNode report, Map<String, String> arguments) {
@@ -573,6 +598,7 @@ final class DelegationSession implements DelegateTaskTool.Handler {
         report.put("report_id", id).put("status", status == null ? "failed" : status)
                 .put("summary", bounded(output == null ? "" : output.text()))
                 .put("transcript_ref", "delegation:" + id);
+        if (output != null && output.status() == com.devcli.tool.ToolStatus.TIMEOUT) report.put("stop_reason", "deadline");
         report.put("knowledge_outcome", "NONE").put("patch_status", "NOT_APPLIED");
         if (output != null) {
             report.put("error_code", output.errorCode().name()).put("retryable", output.retryable());

@@ -3,7 +3,6 @@ package com.devcli.agent;
 import com.devcli.tool.ToolContract;
 import com.devcli.hook.HookDispatcher;
 import com.devcli.hook.HookLifecycle;
-import com.devcli.context.TokenUsageFormatter;
 import com.devcli.llm.LlmClient;
 import com.devcli.llm.SamplingRequestCoordinator;
 import com.devcli.concurrent.CancellationContext;
@@ -15,7 +14,6 @@ import com.devcli.tool.ToolRegistry;
 import com.devcli.tool.ToolPresentation;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -138,6 +136,9 @@ final class AgentExecutionEngine<R> {
             return Optional.empty();
         }
 
+        /** 终止前核对交付条件。非空原因表示本轮可以交付答复，但验收要求尚未满足。 */
+        default String completionBlocker() { return ""; }
+
         R completed(LlmClient.ChatResponse response, AgentBudget budget);
 
         R cancelled(AgentBudget budget);
@@ -153,7 +154,6 @@ final class AgentExecutionEngine<R> {
     private final AgentBudget budget;
     private final HookLifecycle hookLifecycle;
     private final SamplingRequestCoordinator samplingRequests;
-    private final RepeatToolAdvisor repeatToolAdvisor;
     private final ContextReferenceGuard.ReferenceRegistry contextReferenceRegistry;
     private final String engineId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
 
@@ -185,7 +185,6 @@ final class AgentExecutionEngine<R> {
         this.samplingRequests = Objects.requireNonNull(samplingRequests, "samplingRequests");
         this.contextReferenceRegistry = Objects.requireNonNullElseGet(
                 contextReferenceRegistry, ContextReferenceGuard.ReferenceRegistry::new);
-        this.repeatToolAdvisor = RepeatToolAdvisor.fromSystemProperties();
     }
 
     R run(Delegate<R> delegate) {
@@ -254,8 +253,8 @@ final class AgentExecutionEngine<R> {
                 return delegate.cancelled(budget);
             }
             if (budget.iteration() >= delegate.maxIterations()) {
-                FailureFeedback feedback = FailureFeedback.forBudget(
-                        AgentBudget.ExitReason.HARD_ITERATION_LIMIT, budget);
+                FailureFeedback feedback = FailureFeedback.fromReason(
+                        "达到当前角色轮数上限 " + delegate.maxIterations() + " 轮");
                 emitState(eventSink, RunEvent.ExecutionState.ITERATION_LIMIT_REACHED,
                         budget.iteration(), feedback.toRunEvent().reason());
                 eventSink.emit(feedback.toRunEvent());
@@ -266,7 +265,6 @@ final class AgentExecutionEngine<R> {
                 String reason = budget.describeExit(exitReason);
                 emitState(eventSink, RunEvent.ExecutionState.BUDGET_EXCEEDED,
                         budget.iteration(), reason);
-                emitCircuitBreaker(eventSink, exitReason, reason);
                 eventSink.emit(FailureFeedback.forBudget(exitReason, budget).toRunEvent());
                 return delegate.budgetExceeded(exitReason, budget);
             }
@@ -284,9 +282,14 @@ final class AgentExecutionEngine<R> {
                 return delegate.failed(error, budget);
             }
             delegate.beforeIteration(iteration, budget);
-            // 准备期间可能耗尽模型预算。已预留的轮数不重复检查。
+            // 压缩或并行子任务可能在准备期间耗尽时限或费用；轮数已经预留。
             if (delegate.isCancelled() || !budget.hasModelBudget()) {
                 continue;
+            }
+            String budgetWarning = budget.claimBudgetWarning();
+            if (!budgetWarning.isEmpty()) {
+                delegate.history().add(LlmClient.Message.internalUser(budgetWarning));
+                eventSink.emit(new RunEvent.CustomMessage("budget.warning", budgetWarning));
             }
 
             RunEventStreamListener streamListener = new RunEventStreamListener(eventSink);
@@ -326,6 +329,9 @@ final class AgentExecutionEngine<R> {
                             streamListener,
                             requestedToolChoice);
                 }
+                double estimatedCost = budget.recordUsage(llmClient, response);
+                eventSink.emit(new RunEvent.ModelUsage(response.inputTokens(), response.outputTokens(),
+                        response.cachedInputTokens(), estimatedCost));
                 if (delegate.isCancelled()) {
                     salvagePartialAssistant(delegate, eventSink, streamListener, response);
                     emitState(eventSink, RunEvent.ExecutionState.CANCELLED,
@@ -333,19 +339,6 @@ final class AgentExecutionEngine<R> {
                     return delegate.cancelled(budget);
                 }
 
-                budget.recordTokens(
-                        response.inputTokens(),
-                        response.outputTokens(),
-                        response.cachedInputTokens());
-                eventSink.emit(new RunEvent.ModelUsage(
-                        response.inputTokens(),
-                        response.outputTokens(),
-                        response.cachedInputTokens(),
-                        TokenUsageFormatter.estimatedCostCnyValue(
-                                llmClient,
-                                response.inputTokens(),
-                                response.outputTokens(),
-                                response.cachedInputTokens())));
                 delegate.afterResponse(response, iteration, budget);
                 response = Objects.requireNonNullElse(
                         delegate.normalizeResponse(response, iteration, budget), response);
@@ -356,7 +349,6 @@ final class AgentExecutionEngine<R> {
                 }
 
                 if (response.hasToolCalls()) {
-                    budget.recordToolCalls(response.toolCalls());
                     LlmClient.Message assistantMessage = LlmClient.Message.assistant(
                             response.reasoningContent(),
                             response.content(),
@@ -366,8 +358,7 @@ final class AgentExecutionEngine<R> {
                     delegate.beforeToolExecution(response, iteration, budget);
                     eventSink.emit(RunEvent.ToolCalls.from(
                             response.toolCalls(), delegate::toolPresentation));
-                    boolean timeExpired = budget.wallClockExpired();
-                    boolean admitted = !timeExpired && budget.reserveToolCalls(response.toolCalls());
+                    boolean admitted = !budget.wallClockExpired();
                     if (admitted) {
                         if (hookLifecycle != null) {
                             hookLifecycle.toolExecutionsStarted(iteration, response.toolCalls());
@@ -379,10 +370,9 @@ final class AgentExecutionEngine<R> {
                             ? delegate.executeTools(response.toolCalls(), iteration, toolSnapshot)
                             : response.toolCalls().stream().map(call -> new ToolContract.ToolExecutionResult(
                                     call.id(), call.function().name(), call.function().arguments(),
-                                    budget.describeExit(timeExpired ? AgentBudget.ExitReason.WALL_CLOCK_BUDGET_EXCEEDED
-                                            : AgentBudget.ExitReason.TOOL_CALL_LIMIT), 0,
-                                    com.devcli.tool.ToolStatus.REJECTED,
-                                    com.devcli.tool.ToolErrorCode.TOOL_BUDGET_EXCEEDED, false, List.of())).toList();
+                                     budget.describeExit(AgentBudget.ExitReason.WALL_CLOCK_BUDGET_EXCEEDED), 0,
+                                     com.devcli.tool.ToolStatus.TIMEOUT,
+                                     com.devcli.tool.ToolErrorCode.TIMEOUT, false, List.of())).toList();
                     ToolResultReconciler.Reconciliation reconciliation =
                             ToolResultReconciler.reconcile(
                                     response.toolCalls(), returnedResults, delegate::toolPresentation);
@@ -394,13 +384,11 @@ final class AgentExecutionEngine<R> {
                     emitState(eventSink, RunEvent.ExecutionState.TOOL_RESULTS_PAIRED,
                             iteration, toolResults.size() + " 个工具结果已按原调用顺序对账");
                     for (ToolContract.ToolExecutionResult toolResult : toolResults) {
-                        budget.recordToolResult(toolResult);
                         LlmClient.Message toolMessage = LlmClient.Message.tool(
                                 toolResult.id(), toolResult.result());
 
                         delegate.history().add(toolMessage);
                     }
-                    budget.recordToolCycle(toolGovernance.observe(toolResults, toolSnapshot));
                     Optional<ToolContract.ToolExecutionResult> unconfirmed = reconciliation.results().stream()
                             .filter(result -> result.status() == com.devcli.tool.ToolStatus.TERMINATION_UNCONFIRMED)
                             .findFirst();
@@ -440,7 +428,7 @@ final class AgentExecutionEngine<R> {
                         eventSink.emit(FailureFeedback.fromReason(referenceFailure).toRunEvent());
                         return delegate.failed(new IOException(referenceFailure), budget);
                     }
-                    Optional<R> completed = admitted && contextReferenceGuard.isSatisfied()
+                    Optional<R> completed = contextReferenceGuard.isSatisfied()
                             ? delegate.completedAfterToolResults(response, toolResults, iteration, budget)
                             : Optional.empty();
                     if (completed.isPresent()) {
@@ -448,9 +436,25 @@ final class AgentExecutionEngine<R> {
                                 iteration, "工具结果满足当前执行入口的完成条件");
                         return completed.get();
                     }
-                    deliverQueuedMessages(delegate, eventSink, AgentTurnInbox.Channel.STEERING,
-                            delegate.drainSteeringMessages());
-                    injectRepeatToolReminders(delegate, eventSink, toolResults);
+                    if (deliverQueuedMessages(delegate, eventSink, AgentTurnInbox.Channel.STEERING,
+                            delegate.drainSteeringMessages())) {
+                        toolGovernance.reset();
+                        continue;
+                    }
+                    ToolCallGovernance.Loop loop = admitted ? toolGovernance.observe(reconciliation.results()) : null;
+                    if (loop != null) {
+                        String evidence = loop.evidence();
+                        eventSink.emit(new RunEvent.CustomMessage("tool_loop_guard", evidence,
+                                Map.of("action", loop.stop() ? "CIRCUIT_BREAKER" : "ADVISORY",
+                                        "period", Integer.toString(loop.period()), "fingerprint", loop.fingerprint())));
+                        if (loop.stop()) {
+                            var reason = AgentBudget.ExitReason.STAGNATION_DETECTED;
+                            emitState(eventSink, RunEvent.ExecutionState.FAILED, iteration, budget.describeExit(reason));
+                            eventSink.emit(FailureFeedback.forBudget(reason, budget).toRunEvent());
+                            return delegate.budgetExceeded(reason, budget);
+                        }
+                        delegate.history().add(LlmClient.Message.internalUser(evidence + "请根据最近结果更换方法。"));
+                    }
                     continue;
                 }
 
@@ -478,8 +482,9 @@ final class AgentExecutionEngine<R> {
                         delegate.drainFollowUpMessages())) {
                     continue;
                 }
-                emitState(eventSink, RunEvent.ExecutionState.COMPLETED,
-                        iteration, "模型返回最终答复");
+                String blocker = delegate.completionBlocker();
+                emitState(eventSink, blocker.isEmpty() ? RunEvent.ExecutionState.COMPLETED : RunEvent.ExecutionState.FAILED,
+                        iteration, blocker.isEmpty() ? "模型返回最终答复" : blocker);
                 return delegate.completed(response, budget);
             } catch (IOException e) {
                 salvagePartialAssistant(delegate, eventSink, streamListener, null);
@@ -576,76 +581,6 @@ final class AgentExecutionEngine<R> {
         return runId + ":engine_" + engineId + ":iteration_" + iteration;
     }
 
-    /**
-     * 工具结果返回后观察连续重复调用：达到阈值时注入 advisory 提醒（不阻断、不改写），
-     * 并暂缓停滞检测退出，把自我纠正机会留给提醒；超过最大阈值后停止暂缓，由
-     * {@link AgentBudget} 的停滞检测作为最终兜底。
-     */
-    private void injectRepeatToolReminders(Delegate<R> delegate, RunEventSink eventSink,
-                                           List<ToolContract.ToolExecutionResult> toolResults) {
-        if (toolResults == null || toolResults.isEmpty()) {
-            return;
-        }
-        List<RepeatToolAdvisor.Reminder> reminders = new ArrayList<>();
-        for (ToolContract.ToolExecutionResult toolResult : toolResults) {
-            RepeatToolAdvisor.Reminder reminder = repeatToolAdvisor.observeAndMaybeRemind(toolResult);
-            if (reminder != null) {
-                reminders.add(reminder);
-            }
-        }
-        if (!reminders.isEmpty()) {
-            String text = joinReminders(reminders);
-            LlmClient.Message reminderMessage = LlmClient.Message.plugin(text);
-
-            delegate.history().add(reminderMessage);
-            RepeatToolAdvisor.Reminder first = reminders.get(0);
-            eventSink.emit(new RunEvent.CustomMessage(
-                    "repeat_tool_reminder",
-                    text,
-                    Map.of("tool", first.toolName(),
-                            "consecutive", String.valueOf(first.consecutiveCount()),
-                            "gentle", String.valueOf(first.gentle()),
-                            "action", "ADVISORY")));
-            eventSink.emit(new RunEvent.CustomMessage(
-                    "tool_loop_guard",
-                    text,
-                    Map.of("tool", first.toolName(),
-                            "consecutive", String.valueOf(first.consecutiveCount()),
-                            "action", "ADVISORY")));
-        }
-        if (repeatToolAdvisor.suspendsStagnationExit()) {
-            budget.resetStagnation();
-        }
-    }
-
-    private static String joinReminders(List<RepeatToolAdvisor.Reminder> reminders) {
-        StringBuilder sb = new StringBuilder();
-        for (RepeatToolAdvisor.Reminder reminder : reminders) {
-            if (!sb.isEmpty()) {
-                sb.append("\n\n");
-            }
-            sb.append(reminder.text());
-        }
-        return sb.toString();
-    }
-
-    private void emitCircuitBreaker(RunEventSink eventSink,
-                                    AgentBudget.ExitReason exitReason,
-                                    String reason) {
-        if (exitReason != AgentBudget.ExitReason.STAGNATION_DETECTED
-                && exitReason != AgentBudget.ExitReason.REPEATED_TOOL_ERROR
-                && exitReason != AgentBudget.ExitReason.TOOL_CYCLE_DETECTED
-                && exitReason != AgentBudget.ExitReason.CONSECUTIVE_TOOL_FAILURES
-                && exitReason != AgentBudget.ExitReason.TOOL_CALL_LIMIT) {
-            return;
-        }
-        eventSink.emit(new RunEvent.CustomMessage(
-                "tool_loop_guard",
-                reason,
-                Map.of("action", "CIRCUIT_BREAKER",
-                        "reason", exitReason.name(),
-                        "window", String.valueOf(budget.stagnationWindow()))));
-    }
 
     private static void emitPairingIssues(
             RunEventSink eventSink, List<ToolResultReconciler.Issue> issues) {

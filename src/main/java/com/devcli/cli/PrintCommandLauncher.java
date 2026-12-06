@@ -1,6 +1,8 @@
 package com.devcli.cli;
 
 import com.devcli.agent.Agent;
+import com.devcli.agent.AgentBudget;
+import com.devcli.concurrent.CancellationContext;
 import com.devcli.config.DevCliConfig;
 import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
@@ -64,6 +66,7 @@ final class PrintCommandLauncher {
             tools.withProjectPermissions(com.devcli.config.ProjectPermissionsStore.openDefault(),
                     com.devcli.config.ProjectPermissionsStore.key(project));
             try (var store = RuntimeCommandLauncher.openRuntimeStore();
+                 var run = CancellationContext.startRunContext(project, AgentBudget.unattendedLimits());
                  Agent agent = new Agent(client, tools);
                  PlainRenderer renderer = PlainRenderer.nonInteractive(diagnostics);
                  AgentSessionRuntime session = AgentSessionRuntime.adopt(agent, project)) {
@@ -85,6 +88,7 @@ final class PrintCommandLauncher {
                 ObjectNode response = JSON.createObjectNode().put("status", status).put("output", result.output())
                         .put("thread_id", threadId);
                 response.set("usage", usage.json());
+                if (usage.acceptance != null) response.set("acceptance", usage.acceptance);
                 output.println(response);
                 return result.cancelled() ? 130 : status.equals("completed") ? 0 : 1;
             }
@@ -95,7 +99,9 @@ final class PrintCommandLauncher {
         long input;
         long output;
         long cached;
+        double estimatedCostCny;
         RunEvent.ExecutionState state;
+        ObjectNode acceptance;
 
         @Override
         public void emit(RunEvent event) {
@@ -103,14 +109,20 @@ final class PrintCommandLauncher {
                 input += usage.inputTokens();
                 output += usage.outputTokens();
                 cached += Math.min(usage.inputTokens(), usage.cachedInputTokens());
+                estimatedCostCny += usage.estimatedCostCny();
             } else if (event instanceof RunEvent.ExecutionStateChanged execution) {
                 state = execution.state();
+            } else if (event instanceof RunEvent.CustomMessage message
+                    && "delivery.evidence".equals(message.messageType())) {
+                acceptance = JSON.valueToTree(message.attributes());
             }
         }
 
         ObjectNode json() {
             return JSON.createObjectNode().put("input_tokens", input).put("output_tokens", output)
-                    .put("cached_input_tokens", cached).put("cache_hit_ratio", input == 0 ? 0D : (double) cached / input);
+                    .put("cached_input_tokens", cached).put("new_tokens", input - cached + output)
+                    .put("estimated_cost_cny", estimatedCostCny)
+                    .put("cache_hit_ratio", input == 0 ? 0D : (double) cached / input);
         }
     }
 }

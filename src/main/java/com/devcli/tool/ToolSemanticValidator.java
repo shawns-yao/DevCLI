@@ -107,6 +107,7 @@ public final class ToolSemanticValidator {
             case "load_skill" -> validateLoadSkill(arguments);
             case "list_memory" -> validatePositiveInteger(arguments, "limit", 1, 10_000);
             case "save_memory" -> validateMemorySave(arguments);
+            case "observe_preference" -> validatePreferenceObservation(arguments);
             default -> ValidationResult.ok();
         };
     }
@@ -117,6 +118,20 @@ public final class ToolSemanticValidator {
         if (!"user_request".equals(args.path("intent").asText())
                 && !java.util.Set.of("project", "feedback").contains(args.path("type").asText())) {
             return ValidationResult.arguments("主动保存经验必须明确指定 project 或 feedback 类型；user 类型需要用户明确请求");
+        }
+        if (!"user_request".equals(args.path("intent").asText()) && "feedback".equals(args.path("type").asText())) {
+            if (!args.has("observation_id")) return ValidationResult.arguments("主动保存 feedback 需要 observation_id 多会话证据");
+            return validatePositiveInteger(args, "observation_id", 1, Long.MAX_VALUE);
+        }
+        return ValidationResult.ok();
+    }
+
+    private static ValidationResult validatePreferenceObservation(JsonNode args) {
+        if ("record".equals(args.path("action").asText())) {
+            for (String field : java.util.List.of("name", "context", "preference", "task", "evidence")) {
+                ValidationResult result = requireText(args, field, field + " 不能为空");
+                if (!result.valid()) return result;
+            }
         }
         return ValidationResult.ok();
     }
@@ -222,6 +237,8 @@ public final class ToolSemanticValidator {
         if (!result.valid()) {
             return result;
         }
+        result = validateOptionalInteger(args, "context_lines", 0, 3);
+        if (!result.valid()) return result;
         boolean regex = args.path("regex").asBoolean(true);
         if (regex) {
             try {

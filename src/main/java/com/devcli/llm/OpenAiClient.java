@@ -17,6 +17,7 @@ public class OpenAiClient extends AbstractOpenAiCompatibleClient {
     private final String apiKey;
     private final String model;
     private final String apiUrl;
+    private final String channel;
     private final boolean sendReasoningContentInRequestHistory;
 
     public OpenAiClient(String apiKey) {
@@ -24,9 +25,14 @@ public class OpenAiClient extends AbstractOpenAiCompatibleClient {
     }
 
     public OpenAiClient(String apiKey, String model, String baseUrl) {
+        this(apiKey, model, baseUrl, configuredChannel());
+    }
+
+    OpenAiClient(String apiKey, String model, String baseUrl, String channel) {
         this.apiKey = apiKey;
         this.model = model != null && !model.isBlank() ? model : DEFAULT_MODEL;
         this.apiUrl = toChatCompletionsUrl(baseUrl);
+        this.channel = channel;
         this.sendReasoningContentInRequestHistory = shouldEnableReasoningHistory(this.model);
     }
 
@@ -62,17 +68,15 @@ public class OpenAiClient extends AbstractOpenAiCompatibleClient {
 
     @Override
     protected void customizeRequestBody(ObjectNode requestBody) {
-        // 某些网关(如 runanytime.hxi.me)要求指定分组/渠道名，否则默认分到 default 分组可能无权限
-        // 通过 OPENAI_CHANNEL 或 OPENAI_GROUP 配置，常见值: Other / ClaudeCode / Codex
-        String channel = DevCliConfig.getEnvOrDotEnv("OPENAI_CHANNEL");
-        if (channel == null || channel.isBlank()) {
-            channel = DevCliConfig.getEnvOrDotEnv("OPENAI_GROUP");
-        }
-        if (channel != null && !channel.isBlank()) {
-            // 同时添加多个可能的字段名，网关会自动识别
+        if (channel != null) {
             requestBody.put("channel", channel);
             requestBody.put("group", channel);
         }
+    }
+
+    private static String configuredChannel() {
+        String channel = DevCliConfig.getEnvOrDotEnv("OPENAI_CHANNEL");
+        return channel == null ? DevCliConfig.getEnvOrDotEnv("OPENAI_GROUP") : channel;
     }
 
     private static String toChatCompletionsUrl(String baseUrl) {

@@ -119,7 +119,7 @@ final class HistoryFallback {
                 ? sourceCursor.sourceHash() : historyFingerprint(history);
         CompactBoundaryMetadata fallbackMetadata = new CompactBoundaryMetadata(
                 "history", "token_threshold", "fallback", currentTokens,
-                0, history.size(), 0, keptMessages, 0, List.of(), "none", "none", true,
+                0, history.size(), 0, keptMessages, 0, List.of(), "none", true,
                 0, 0, "fallback", sourceHash,
                 sourceCursor.eventEnd() > 0 ? 0 : systemEnd,
                 sourceCursor.eventEnd() > 0 ? 0 : deleteUpTo,
@@ -163,7 +163,7 @@ final class HistoryFallback {
                     fallbackMetadata.compactType(), fallbackMetadata.trigger(), fallbackMetadata.mode(),
                     fallbackMetadata.preTokens(), TokenBudget.estimateMessagesTokens(preserved),
                     fallbackMetadata.originalMessages(), preserved.size(), fallbackMetadata.retainedMessages(),
-                    body.length(), fallbackMetadata.loadedSkills(), fallbackMetadata.ragEpoch(),
+                    body.length(), fallbackMetadata.loadedSkills(),
                     fallbackMetadata.mcpToolSnapshot(), fallbackMetadata.postCompactRestoreEnabled(),
                     fallbackMetadata.protectedConstraints(), fallbackMetadata.restoredConstraints(),
                     fallbackMetadata.semanticGuardStatus(), fallbackMetadata.sourceHash(),

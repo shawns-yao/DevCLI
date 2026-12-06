@@ -12,6 +12,7 @@ import com.devcli.workspace.WriteGateResult;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 public final class FileToolProvider implements ToolProvider {
@@ -100,9 +101,9 @@ public final class FileToolProvider implements ToolProvider {
                             context.executionEnvironment().createDirectories(parent);
                         }
                         context.executionEnvironment().writeString(safe, content);
-                        context.recordFileWrite(path, safe, before, content, activeStep);
+                        String resource = context.recordFileWrite(path, safe, before, content, activeStep);
                         executionContext.throwIfCancelled();
-                        return ToolOutput.success("文件已写入: " + path);
+                        return ToolOutput.success("文件已写入: " + path).withModifiedResources(List.of(resource));
                     } catch (Exception e) {
                         return ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
                                 "写入文件失败: " + e.getMessage(), false);
@@ -186,10 +187,11 @@ public final class FileToolProvider implements ToolProvider {
                     try {
                         executionContext.throwIfCancelled();
                         context.executionEnvironment().writeString(safe, content);
-                        context.recordFileWrite(path, safe, before, content, activeStep);
+                        String resource = context.recordFileWrite(path, safe, before, content, activeStep);
                         executionContext.throwIfCancelled();
                         return ToolOutput.success("文件已修改: " + path + "（替换 " + edit.replacements() + " 处"
-                                + (edit.whitespaceMatched() ? "，使用完整行空白容错" : "") + "）");
+                                + (edit.whitespaceMatched() ? "，使用完整行空白容错" : "") + "）")
+                                .withModifiedResources(List.of(resource));
                     } catch (Exception e) {
                         return ToolOutput.error(ToolErrorCode.EXECUTION_FAILED,
                                 "编辑写入失败: " + e.getMessage(), false);

@@ -70,7 +70,7 @@ public class DevCliConfig {
      */
     @JsonIgnoreProperties(ignoreUnknown = false)
     public static class PermissionsConfig {
-        private String defaultMode = "default";
+        private String defaultMode = "auto";
         private List<String> hardDeny = new ArrayList<>();
         private List<String> softDeny = new ArrayList<>();
         private List<String> allow = new ArrayList<>();
@@ -84,7 +84,7 @@ public class DevCliConfig {
          * 与规则的处理方式一致。</p>
          */
         public String getDefaultMode() {
-            return defaultMode == null || defaultMode.isBlank() ? "default" : defaultMode;
+            return defaultMode == null || defaultMode.isBlank() ? "auto" : defaultMode;
         }
 
         public void setDefaultMode(String defaultMode) {

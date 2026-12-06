@@ -3,6 +3,10 @@ package com.devcli.agent;
 import com.devcli.tool.ToolContract;
 import com.devcli.tool.ToolStatus;
 import com.devcli.tool.ToolInvocationFingerprint;
+import com.devcli.tool.CommandResultMetadata;
+import com.devcli.tool.ModifiedResource;
+import com.devcli.tool.FileReadPage;
+import com.devcli.tool.ToolResultArtifact;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -15,29 +19,52 @@ import java.util.List;
 
 /** Task-local repeated-observation detection and actionable tool errors. */
 final class ToolCallGovernance {
+    private static final int REPETITIONS = 3;
+    private static final int MAX_PERIOD = 4;
     private final Deque<String> observations = new ArrayDeque<>();
+    private String nextAfterWarning;
+    private int warnedPeriod;
 
+    record Loop(int period, String tools, String fingerprint, boolean stop) {
+        String evidence() {
+            return "工具 " + tools + " 的调用和结果连续重复 " + REPETITIONS + " 个周期"
+                    + "（周期 " + period + " 轮，最近结果指纹 " + fingerprint + "）。";
+        }
+    }
 
-    boolean observe(List<ToolContract.ToolExecutionResult> results, ToolContract.ToolSnapshot snapshot) {
-        // Unknown effects, mutations and rich evidence are not proof of an unchanged observation.
-        if (snapshot == null || results.isEmpty() || results.stream().anyMatch(result ->
-                snapshot.effect(result.name()) != ToolContract.ToolEffect.READ_ONLY
-                        || result.status() != ToolStatus.SUCCESS || !result.imageParts().isEmpty()
-                        || result.sideChannels().stream().anyMatch(channel ->
-                        !(channel instanceof com.devcli.tool.FileReadPage)))) {
-            observations.clear();
-            return false;
+    void reset() {
+        observations.clear();
+        nextAfterWarning = null;
+    }
+
+    Loop observe(List<ToolContract.ToolExecutionResult> results) {
+        if (results.isEmpty()) {
+            reset();
+            return null;
         }
         StringBuilder value = new StringBuilder();
         for (var result : results) {
             value.append(digest(ToolInvocationFingerprint.of(result.name(), result.argumentsJson())))
-                    .append(digest(result.result())).append(digest(result.sideChannels().toString()));
+                    .append(digest(result.status() + "/" + result.errorCode()))
+                    .append(digest(result.sideChannels().stream().filter(ToolResultArtifact.class::isInstance)
+                            .map(ToolResultArtifact.class::cast).map(ToolResultArtifact::sha256)
+                            .filter(hash -> !hash.isBlank()).findFirst().orElse(result.result())));
+            for (var channel : result.sideChannels()) {
+                if (channel instanceof CommandResultMetadata || channel instanceof FileReadPage
+                        || channel instanceof ModifiedResource) value.append(digest(channel.toString()));
+            }
+            for (var image : result.imageParts()) {
+                value.append(digest(image.imageUrl())).append(digest(image.imageBase64()));
+            }
         }
-        observations.addLast(digest(value.toString()));
-        while (observations.size() > 12) observations.removeFirst();
+        String fingerprint = digest(value.toString());
+        if (fingerprint.equals(nextAfterWarning)) return loop(results, fingerprint, warnedPeriod, true);
+        nextAfterWarning = null;
+        observations.addLast(fingerprint);
+        while (observations.size() > REPETITIONS * MAX_PERIOD) observations.removeFirst();
         List<String> recent = new ArrayList<>(observations);
-        for (int period = 2; period <= 4; period++) {
-            int start = recent.size() - 3 * period;
+        for (int period = 1; period <= MAX_PERIOD; period++) {
+            int start = recent.size() - REPETITIONS * period;
             if (start < 0) continue;
             boolean repeated = true;
             for (int index = start + period; index < recent.size(); index++) {
@@ -46,9 +73,19 @@ final class ToolCallGovernance {
                     break;
                 }
             }
-            if (repeated) return true;
+            if (repeated) {
+                nextAfterWarning = recent.get(recent.size() - period);
+                warnedPeriod = period;
+                return loop(results, fingerprint, period, false);
+            }
         }
-        return false;
+        return null;
+    }
+
+    private static Loop loop(List<ToolContract.ToolExecutionResult> results, String fingerprint, int period, boolean stop) {
+        String tools = results.stream().map(ToolContract.ToolExecutionResult::name).distinct()
+                .limit(4).collect(java.util.stream.Collectors.joining("、"));
+        return new Loop(period, tools, fingerprint.substring(0, 12), stop);
     }
 
 

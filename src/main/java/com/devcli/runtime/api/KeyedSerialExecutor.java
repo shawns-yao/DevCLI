@@ -97,6 +97,7 @@ final class KeyedSerialExecutor {
             try {
                 task.runnable().run();
             } catch (Error fatal) {
+                notifyFatal(task, fatal);
                 abortLane(key, lane, fatal);
                 throw fatal;
             } catch (Throwable failure) {
@@ -142,11 +143,15 @@ final class KeyedSerialExecutor {
         });
         pending.addAndGet(-aborted.size());
         for (TaskEntry entry : aborted) {
-            try {
-                entry.fatalFailureHandler().accept(fatal);
-            } catch (Throwable callbackFailure) {
-                fatal.addSuppressed(callbackFailure);
-            }
+            notifyFatal(entry, fatal);
+        }
+    }
+
+    private static void notifyFatal(TaskEntry entry, Error fatal) {
+        try {
+            entry.fatalFailureHandler().accept(fatal);
+        } catch (Throwable callbackFailure) {
+            if (callbackFailure != fatal) fatal.addSuppressed(callbackFailure);
         }
     }
 

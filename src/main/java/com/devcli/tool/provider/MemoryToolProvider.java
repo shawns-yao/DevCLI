@@ -22,7 +22,8 @@ public final class MemoryToolProvider implements ToolProvider {
                                 java.util.List.of("user", "feedback", "project", "reference")),
                         new ToolParameter("scope", "string", "作用域；留空默认当前项目", false,
                                 java.util.List.of("global", "project")),
-                        new ToolParameter("valid_days", "integer", "可选有效天数，1–3650；留空为长期有效", false)),
+                        new ToolParameter("valid_days", "integer", "可选有效天数，1–3650；留空为长期有效", false),
+                        new ToolParameter("observation_id", "integer", "主动保存 feedback 时必填；observe_preference 返回的观察 ID，fact 必须使用其保存内容", false)),
                 args -> saveMemory(context, args)
         ));
         context.registerTool(ToolContract.Tool.structured(

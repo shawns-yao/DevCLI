@@ -7,6 +7,7 @@ import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
 import com.devcli.llm.LlmClient;
 import com.devcli.runtime.RunCoordinator;
+import java.nio.file.Path;
 
 import java.nio.file.Path;
 import java.util.concurrent.Callable;
@@ -44,6 +45,7 @@ public final class ConversationTurnRecorder {
         coordinator.submitInteractive(turnId, threadId, run.branchId(), mode, input);
         coordinator.start(turnId);
         RuntimeEventPublisher journal = new RuntimeEventPublisher(store, threadId, turnId);
+        PreferenceObservations.bind(agent, store, threadId, Path.of(agent.getToolRegistry().getProjectPath()));
         RunEventSink previous = agent.getRunEventSink();
         agent.setRunEventSink(RunEventSink.composite(journal, previous));
         agent.setOriginalHistorySupplier(() -> store.originalConversationMessages(threadId));

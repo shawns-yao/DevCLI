@@ -1,7 +1,6 @@
 package com.devcli.concurrent;
 
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -9,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 public final class BackgroundWorkers {
     private BackgroundWorkers() { }
 
-    public static ExecutorService create(String name, int workers, int queueCapacity) {
+    public static ThreadPoolExecutor create(String name, int workers, int queueCapacity) {
         return new ThreadPoolExecutor(workers, workers, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), runnable -> {
             Thread thread = new Thread(null, runnable, name, 0, false);

@@ -7,7 +7,6 @@ import com.devcli.llm.LlmClient;
 import com.devcli.memory.ConversationHistoryCompactor;
 import com.devcli.memory.TokenBudget;
 import com.devcli.concurrent.CancellationContext;
-import com.devcli.concurrent.CancellationToken;
 import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
 import com.devcli.tool.ToolErrorCode;
@@ -134,6 +133,7 @@ final class DelegationChildLoop implements AgentExecutionEngine.Delegate<ToolOut
             result = new AgentExecutionEngine<ToolOutput>(client, budget, HookLifecycle.load(registry)).run(this);
         } finally {
             if (state.isActive(id)) {
+                if (context.isTimedOut()) Thread.interrupted();
                 try {
                     state.saveRecovery(id, arguments, history.messages(), null);
                 } catch (IOException e) {
@@ -241,8 +241,8 @@ final class DelegationChildLoop implements AgentExecutionEngine.Delegate<ToolOut
         return ToolOutput.success(reportSerializer.apply(report));
     }
     @Override public ToolOutput cancelled(AgentBudget currentBudget) {
-        if (context.cancellation().map(c -> c.reason() == CancellationToken.Reason.TIMEOUT).orElse(false)) {
-            return terminalReport("timed_out", "子任务超过执行期限", ToolErrorCode.TIMEOUT, false);
+        if (context.isTimedOut()) {
+            return terminalReport("partial", "子任务超过执行期限", ToolErrorCode.TIMEOUT, false);
         }
         return terminalReport("cancelled", "子任务已取消", ToolErrorCode.CANCELLED, false);
     }
@@ -266,9 +266,11 @@ final class DelegationChildLoop implements AgentExecutionEngine.Delegate<ToolOut
                                        ToolErrorCode errorCode, boolean retryable) {
         ObjectNode report = JSON.createObjectNode();
         report.put("child_id", id).put("report_id", id).put("status", status)
+                .put("error_code", errorCode.name())
                 .put("summary", DelegationSession.bounded(summary)).put("transcript_ref", "delegation:" + id);
         report.putArray("modified_resources");
         appendEvidence(report);
+        if (errorCode == ToolErrorCode.TIMEOUT) report.put("stop_reason", "deadline");
         report.withArray("open_questions").add(DelegationSession.bounded(summary));
         report.putArray("facts_discovered");
         if (errorCode == ToolErrorCode.TERMINATION_UNCONFIRMED) {
@@ -276,7 +278,7 @@ final class DelegationChildLoop implements AgentExecutionEngine.Delegate<ToolOut
             return ToolOutput.terminationUnconfirmed(reportSerializer.apply(report));
         }
         com.devcli.tool.ToolStatus toolStatus = "cancelled".equals(status)
-                ? com.devcli.tool.ToolStatus.CANCELLED : "timed_out".equals(status)
+                ? com.devcli.tool.ToolStatus.CANCELLED : errorCode == ToolErrorCode.TIMEOUT
                 ? com.devcli.tool.ToolStatus.TIMEOUT : com.devcli.tool.ToolStatus.ERROR;
         return new ToolOutput(toolStatus, errorCode, retryable,
                 reportSerializer.apply(report), List.of(), List.of(), List.of());
@@ -351,10 +353,9 @@ private record BudgetedSummaryClient(LlmClient delegate, AgentBudget budget, Run
             throw new IOException("子任务预算耗尽或已取消，停止摘要调用");
         }
         ChatResponse response = delegate.chat(messages, tools, listener);
-        budget.recordTokens(response.inputTokens(), response.outputTokens(), response.cachedInputTokens());
+        double estimatedCost = budget.recordUsage(delegate, response);
         events.emit(new RunEvent.ModelUsage(response.inputTokens(), response.outputTokens(),
-                response.cachedInputTokens(), com.devcli.context.TokenUsageFormatter.estimatedCostCnyValue(
-                        delegate, response.inputTokens(), response.outputTokens(), response.cachedInputTokens())));
+                response.cachedInputTokens(), estimatedCost));
         return response;
     }
     @Override public String getModelName() { return delegate.getModelName(); }

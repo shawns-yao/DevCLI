@@ -19,7 +19,7 @@ final class WorkspaceSourceTree {
 
     static List<Path> collectRegularFiles(Path projectRoot, Path workspaceBase) throws IOException {
         Path root = WorkspacePathPolicy.normalize(projectRoot);
-        Path base = WorkspacePathPolicy.normalize(workspaceBase);
+        Path base = workspaceBase == null ? null : WorkspacePathPolicy.normalize(workspaceBase);
         List<Path> sources = new ArrayList<>();
         Files.walkFileTree(root, new SimpleFileVisitor<>() {
             @Override

@@ -1,5 +1,6 @@
 package com.devcli.runtime.task;
 
+import com.devcli.agent.AgentBudget;
 import com.devcli.config.ConfigResolver;
 import com.devcli.concurrent.CancellationContext;
 import com.devcli.concurrent.RunContext;
@@ -138,16 +139,16 @@ public class DurableTaskManager implements Closeable {
         if (current.isEmpty() || current.get().terminal()) {
             return false;
         }
-        RunningTask runningTask = runningTasks.remove(id);
+        if (!coordinator.cancel(id, "用户取消")) {
+            return false;
+        }
+        RunningTask runningTask = runningTasks.get(id);
         if (runningTask != null) {
             runningTask.context().cancel();
             runningTask.thread().interrupt();
         }
-        boolean canceled = coordinator.cancel(id, "用户取消");
-        if (canceled) {
-            notifyAll();
-        }
-        return canceled;
+        notifyAll();
+        return true;
     }
 
     public Path dbPath() {
@@ -168,7 +169,8 @@ public class DurableTaskManager implements Closeable {
                     }
                     run = claimed.get();
                     context = CancellationContext.startRunContext(projectPath, run.id(), run.threadId(),
-                            run.branchId(), coordinator.recoveryEvidenceSink(run.id(), run.threadId(), run.branchId()));
+                            run.branchId(), coordinator.recoveryEvidenceSink(run.id(), run.threadId(), run.branchId()),
+                            AgentBudget.unattendedLimits());
                     runningTasks.put(run.id(), new RunningTask(Thread.currentThread(), context));
                 }
                 execute(run, context);

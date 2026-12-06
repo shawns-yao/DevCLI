@@ -135,6 +135,11 @@ final class AgentStreamPresenter implements LlmClient.StreamListener, RunEventSi
             onContentDelta(message.content());
         } else if (event instanceof RunEvent.ToolCalls toolCalls && renderer != null) {
             renderer.appendToolCallEvents(toolCalls.calls());
+        } else if (event instanceof RunEvent.CustomMessage message
+                && ("budget.warning".equals(message.messageType())
+                || ("tool_loop_guard".equals(message.messageType())
+                && "ADVISORY".equals(message.attributes().get("action"))))) {
+            output.get().println(message.content());
         }
     }
 

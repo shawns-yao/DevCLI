@@ -5,58 +5,45 @@ package com.devcli.hitl;
  *
  * 决策类型：
  * - APPROVED:      批准执行，使用原始参数
- * - APPROVED_ALL:  批准本次会话所有后续同类工具操作（批量模式）
- * - APPROVED_ALL_BY_SERVER: 批准本次会话同一 MCP server 的后续操作
+ * - APPROVED_ALL:  批准本次任务后续同一工具操作
  * - REJECTED:      拒绝执行，Agent 收到拒绝通知后可重新规划
- * - MODIFIED:      修改参数后执行（用户可以调整命令或文件内容）
  * - SKIPPED:       跳过本步骤，继续后续操作
  */
 public record ApprovalResult(
         Decision decision,
-        String modifiedArguments,
         String reason
 ) {
     public enum Decision {
         APPROVED,
         APPROVED_ALL,
-        APPROVED_ALL_BY_SERVER,
         APPROVED_PREFIX,
         REJECTED,
-        MODIFIED,
         REDACTED,
         SKIPPED
     }
 
     public static ApprovalResult approve() {
-        return new ApprovalResult(Decision.APPROVED, null, null);
+        return new ApprovalResult(Decision.APPROVED, null);
     }
 
     public static ApprovalResult approveAll() {
-        return new ApprovalResult(Decision.APPROVED_ALL, null, null);
-    }
-
-    public static ApprovalResult approveAllByServer() {
-        return new ApprovalResult(Decision.APPROVED_ALL_BY_SERVER, null, null);
+        return new ApprovalResult(Decision.APPROVED_ALL, null);
     }
 
     public static ApprovalResult approvePrefix() {
-        return new ApprovalResult(Decision.APPROVED_PREFIX, null, null);
+        return new ApprovalResult(Decision.APPROVED_PREFIX, null);
     }
 
     public static ApprovalResult reject(String reason) {
-        return new ApprovalResult(Decision.REJECTED, null, reason);
-    }
-
-    public static ApprovalResult modify(String modifiedArguments) {
-        return new ApprovalResult(Decision.MODIFIED, modifiedArguments, null);
+        return new ApprovalResult(Decision.REJECTED, reason);
     }
 
     public static ApprovalResult skip() {
-        return new ApprovalResult(Decision.SKIPPED, null, null);
+        return new ApprovalResult(Decision.SKIPPED, null);
     }
 
     public static ApprovalResult redact() {
-        return new ApprovalResult(Decision.REDACTED, null, null);
+        return new ApprovalResult(Decision.REDACTED, null);
     }
 
     public boolean isRedacted() {
@@ -65,21 +52,11 @@ public record ApprovalResult(
 
     public boolean isApproved() {
         return decision == Decision.APPROVED || decision == Decision.APPROVED_ALL
-                || decision == Decision.APPROVED_ALL_BY_SERVER
-                || decision == Decision.APPROVED_PREFIX
-                || decision == Decision.MODIFIED;
+                || decision == Decision.APPROVED_PREFIX;
     }
 
     public boolean isApprovedAll() {
         return decision == Decision.APPROVED_ALL;
-    }
-
-    public boolean isApprovedAllForTool() {
-        return decision == Decision.APPROVED_ALL;
-    }
-
-    public boolean isApprovedAllForServer() {
-        return decision == Decision.APPROVED_ALL_BY_SERVER;
     }
 
     public boolean isRejected() {
@@ -90,14 +67,4 @@ public record ApprovalResult(
         return decision == Decision.SKIPPED;
     }
 
-    /**
-     * 获取实际执行时使用的参数
-     * 如果是 MODIFIED，返回用户修改后的参数；否则返回 null（调用方使用原始参数）
-     */
-    public String effectiveArguments(String originalArguments) {
-        if (decision == Decision.MODIFIED && modifiedArguments != null && !modifiedArguments.isBlank()) {
-            return modifiedArguments;
-        }
-        return originalArguments;
-    }
 }

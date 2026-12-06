@@ -330,8 +330,6 @@ final class ToolAccessContext {
         fork.synchronousWorkerGate = registry.synchronousWorkerGate;
         fork.browserGuard = registry.browserGuard;
         fork.browserConnector = registry.browserConnector;
-        fork.memorySaveHandler = registry.memorySaveHandler;
-        fork.memoryListHandler = registry.memoryListHandler;
         fork.agentContextTools.copyHandlersFrom(registry.agentContextTools);
         fork.skillRegistry = registry.skillRegistry;
         fork.skillContextBuffer = registry.skillContextBuffer == null ? null : registry.skillContextBuffer.copy();

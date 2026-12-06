@@ -1,6 +1,7 @@
 package com.devcli.runtime.api;
 
 import com.devcli.agent.AgentTurnInbox;
+import com.devcli.concurrent.RunBudgetLimits;
 import com.devcli.llm.LlmClient;
 import com.devcli.memory.CompactBoundaryMetadata;
 import com.devcli.event.RunEventSink;
@@ -20,6 +21,11 @@ public interface TurnRunner {
 
     default java.nio.file.Path projectPath() {
         return java.nio.file.Path.of(".");
+    }
+
+    default TurnResult run(String threadId, String input, RunEventSink eventSink, RunBudgetLimits limits)
+            throws Exception {
+        return run(threadId, input, eventSink);
     }
 
     default QueueResult enqueueSteering(String threadId, String input) {

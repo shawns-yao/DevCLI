@@ -9,7 +9,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -311,28 +310,6 @@ public class MemoryManager implements AutoCloseable {
     /** 标记明确任务结束；投影保留到下一任务开始，避免最终答复丢失证据。 */
     public void endTask(String taskId) {
         sessionMemory.endTask(taskId);
-    }
-
-    /**
-     * 任务收尾钩子。
-     *
-     * <p>这里**不再自动写长期记忆**。旧实现把任务快照交给全隔离 Curator，
-     * 由它判证据、提作用域、进待确认队列；对齐 WorkBuddy 后记忆由 agent 在
-     * 判断「这条值得跨会话保留」时显式写入（{@code save_memory} / {@code /save}），
-     * 不再由收尾阶段批量猜测。保留空实现是为了让调用方不必感知这次移除。
-     */
-    public void completeTask(String taskId) {
-        // 有意为空：见方法注释。
-    }
-
-    /** 兼容旧调用点；收尾阶段不再自动提取长期记忆。 */
-    public void completeTask(String taskId, String userInput, String result, String projectPath) {
-        completeTask(taskId);
-    }
-
-    /** 兼容运行时注入；新长期记忆路径不再使用独立 Curator 模型。 */
-    public void setMemoryCuratorClient(LlmClient curatorClient) {
-        // no-op
     }
 
     // ─────────────────────────────────────────────────────────
@@ -689,20 +666,6 @@ public class MemoryManager implements AutoCloseable {
             }
         }
         if (!latest.isEmpty()) setTaskState(AgentWorkPlan.STATE_KEY, latest);
-    }
-
-    public String currentRagEpochSnapshot() {
-        if (memoryIgnored) {
-            return "none";
-        }
-        LinkedHashSet<String> epochs = new LinkedHashSet<>();
-        for (SessionMemory.RagEvidence evidence : sessionMemory.getRagEvidenceMemory()) {
-            String epoch = evidence.indexEpoch();
-            if (epoch != null && !epoch.isBlank()) {
-                epochs.add(epoch);
-            }
-        }
-        return epochs.isEmpty() ? "none" : String.join(", ", epochs);
     }
 
 

@@ -440,6 +440,11 @@ public class RuntimeThreadStore implements RunStore {
         return appendEvent(threadId, executionBranchId(threadId), type, data);
     }
 
+    public java.util.function.Function<Map<String, String>, com.devcli.tool.ToolOutput> preferenceObserver(
+            String threadId, Path projectPath) {
+        return new PreferenceObservations(this, connection, threadId, projectPath)::apply;
+    }
+
     public synchronized long appendEvent(String threadId, String branchId, String type, String data) {
         var run = com.devcli.concurrent.CancellationContext.currentRun();
         return appendEvent(threadId, branchId, run == null ? "" : run.runId(), type, data);

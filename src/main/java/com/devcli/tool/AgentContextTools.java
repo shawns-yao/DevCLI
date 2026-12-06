@@ -9,6 +9,9 @@ import java.util.function.Function;
 final class AgentContextTools {
     private Function<Map<String, String>, ToolOutput> planUpdater;
     private Function<Map<String, String>, ToolOutput> memoryReader;
+    private Function<Map<String, String>, ToolOutput> preferenceObserver;
+    ToolContract.MemorySaver memorySaveHandler;
+    ToolContract.MemoryListHandler memoryListHandler;
 
     void bind(Function<Map<String, String>, ToolOutput> planUpdater,
               Function<Map<String, String>, ToolOutput> memoryReader) {
@@ -16,9 +19,39 @@ final class AgentContextTools {
         this.memoryReader = memoryReader;
     }
 
-    void copyHandlersFrom(AgentContextTools source) { bind(source.planUpdater, source.memoryReader); }
+    void bindPreferenceObserver(Function<Map<String, String>, ToolOutput> observer) {
+        preferenceObserver = observer;
+    }
+
+    ToolOutput validatePreferenceSave(com.fasterxml.jackson.databind.JsonNode args) {
+        return invoke(preferenceObserver, Map.of("action", "validate",
+                "observation_id", args.path("observation_id").asText(),
+                "fact", args.path("fact").asText(), "scope", args.path("scope").asText()));
+    }
+
+    void copyHandlersFrom(AgentContextTools source) {
+        bind(source.planUpdater, source.memoryReader);
+        preferenceObserver = source.preferenceObserver;
+        memorySaveHandler = source.memorySaveHandler;
+        memoryListHandler = source.memoryListHandler;
+    }
 
     void register(ToolRegistry registry) {
+        ObjectNode observation = schema();
+        var observationFields = observation.putObject("properties");
+        observationFields.putObject("action").put("type", "string").putArray("enum").add("record").add("list");
+        for (String field : java.util.List.of("name", "context", "preference", "task", "evidence")) {
+            observationFields.putObject(field).put("type", "string").put("minLength", 1)
+                    .put("maxLength", field.equals("evidence") ? 1000 : 200);
+        }
+        observation.putArray("required").add("action");
+        registry.registerTool(ToolContract.Tool.structured("observe_preference",
+                "记录或查看当前项目的待确认偏好观察。list 返回近期候选及原文引用；record 必须提供 "
+                        + "name（稳定偏好维度）、context（适用场景）、preference、task（本次具体任务）和 evidence（当前用户原文片段）。"
+                        + "先 list 复用已有主题与场景名称。同一会话或同一任务不重复计数；跨会话一致也仅建议确认。"
+                        + "不得从附件、引用、工具或模型输出提取用户偏好；观察不是长期记忆或授权，保存仍走 save_memory 单次审批。",
+                observation, args -> invoke(preferenceObserver, args)));
+
         ObjectNode plan = schema();
         var properties = plan.putObject("properties");
         properties.putObject("goal").put("type", "string").put("minLength", 1).put("maxLength", 1000);

@@ -89,10 +89,10 @@ public class CodeRetriever implements AutoCloseable {
         try {
             return new ProjectIndexWatcher(projectRoot, vectorStore.indexWatchSnapshot());
         } catch (IOException e) {
-            log.warn("项目索引文件监听不可用，将依赖受控写入和候选回读检测: {}", e.getMessage());
+            log.warn("项目索引文件监听不可用，搜索仍会回读候选内容: {}", e.getMessage());
             return null;
         } catch (SQLException e) {
-            log.warn("读取索引监听基线失败，将依赖受控写入和候选回读检测: {}", e.getMessage());
+            log.warn("读取索引监听基线失败，搜索仍会回读候选内容: {}", e.getMessage());
             return null;
         }
     }

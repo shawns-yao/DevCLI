@@ -1,10 +1,12 @@
 package com.devcli.runtime.api;
 
+import com.devcli.agent.AgentBudget;
 import com.devcli.concurrent.CancellationContext;
 import com.devcli.concurrent.RunContext;
+import com.devcli.concurrent.RunBudgetLimits;
 import com.devcli.config.ConfigResolver;
-import com.devcli.runtime.store.RunStore;
 import com.devcli.runtime.RunCoordinator;
+import com.devcli.runtime.store.RunStore;
 import com.devcli.event.RunEvent;
 import com.devcli.agent.AgentTurnInbox;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -19,7 +21,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.SynchronousQueue;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -46,10 +50,8 @@ public class RuntimeApiServer implements AutoCloseable {
     private final KeyedSerialExecutor serialTurnExecutor;
     private final ThreadPoolExecutor streamExecutor;
     private volatile boolean closed;
-    private final java.util.concurrent.ConcurrentMap<String, ActiveTurn> activeTurns =
-            new java.util.concurrent.ConcurrentHashMap<>();
-
-    private final java.util.Map<String, RuntimeEventPublisher> waitingTurns = new java.util.HashMap<>();
+    private final Map<String, ActiveTurn> activeTurns = new ConcurrentHashMap<>();
+    private final Map<String, RuntimeEventPublisher> waitingTurns = new java.util.HashMap<>();
 
     private record ActiveTurn(String id, RunContext context, RuntimeEventPublisher events) {}
 
@@ -167,6 +169,14 @@ public class RuntimeApiServer implements AutoCloseable {
             writeJson(exchange, 400, "{\"error\":\"input_required\"}");
             return;
         }
+        RunBudgetLimits limits;
+        try {
+            limits = turnBudget(body.path("budget"));
+        } catch (IllegalArgumentException invalidBudget) {
+            writeJson(exchange, 400, "{\"error\":\"invalid_budget\",\"message\":\""
+                    + escape(invalidBudget.getMessage()) + "\"}");
+            return;
+        }
         String turnId = "turn_" + Long.toHexString(System.nanoTime());
         String branchId = store.activeBranchId(threadId);
         String status;
@@ -178,7 +188,7 @@ public class RuntimeApiServer implements AutoCloseable {
                 runCoordinator.submitRuntime(turnId, threadId, branchId, input);
                 waitingTurns.put(turnId, events);
                 try {
-                    serialTurnExecutor.execute(threadId, () -> runTurn(threadId, branchId, turnId, input),
+                    serialTurnExecutor.execute(threadId, () -> runTurn(threadId, branchId, turnId, input, limits),
                             fatal -> failWaitingTurn(turnId));
                     status = "enqueued";
                 } catch (RejectedExecutionException busy) {
@@ -203,6 +213,33 @@ public class RuntimeApiServer implements AutoCloseable {
                 events.emit(new RunEvent.TurnFailed("fatal_runtime_error"));
             }
         }
+    }
+
+    static RunBudgetLimits turnBudget(JsonNode budget) {
+        RunBudgetLimits defaults = AgentBudget.unattendedLimits();
+        if (budget.isMissingNode()) return defaults;
+        if (!budget.isObject()) throw new IllegalArgumentException("budget 必须是对象");
+        int iterations = (int) positiveBudgetInteger(budget, "max_iterations", defaults.maxIterations(),
+                Integer.MAX_VALUE);
+        long wallMillis = positiveBudgetInteger(budget, "max_wall_millis", defaults.maxWallMillis(),
+                java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Long.MAX_VALUE));
+        JsonNode cost = budget.path("max_estimated_cost_cny");
+        if (!cost.isMissingNode() && (!cost.isNumber() || !Double.isFinite(cost.doubleValue())
+                || cost.doubleValue() <= 0)) {
+            throw new IllegalArgumentException("max_estimated_cost_cny 必须是大于 0 的有限数字");
+        }
+        return new RunBudgetLimits(iterations, wallMillis,
+                cost.isMissingNode() ? defaults.maxEstimatedCostCny() : cost.doubleValue());
+    }
+
+    private static long positiveBudgetInteger(JsonNode budget, String field, long fallback, long maximum) {
+        JsonNode value = budget.path(field);
+        if (value.isMissingNode()) return fallback;
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() <= 0
+                || value.longValue() > maximum) {
+            throw new IllegalArgumentException(field + " 必须是 1 到 " + maximum + " 之间的整数");
+        }
+        return value.longValue();
     }
 
     private void handleQueue(HttpExchange exchange, String threadId,
@@ -277,13 +314,13 @@ public class RuntimeApiServer implements AutoCloseable {
         writeJson(exchange, 202, "{\"cancelled\":" + cancelled + "}");
     }
 
-    private void runTurn(String threadId, String branchId, String turnId, String input) {
+    private void runTurn(String threadId, String branchId, String turnId, String input, RunBudgetLimits limits) {
         ActiveTurn active;
         synchronized (waitingTurns) {
             var events = waitingTurns.remove(turnId);
             if (events == null || !runCoordinator.start(turnId)) return;
             var run = CancellationContext.startRunContext(runner.projectPath(), turnId, threadId, branchId,
-                    runCoordinator.recoveryEvidenceSink(turnId, threadId, branchId));
+                    runCoordinator.recoveryEvidenceSink(turnId, threadId, branchId), limits);
             active = new ActiveTurn(turnId, run, events);
             activeTurns.put(threadId, active);
         }
@@ -310,7 +347,7 @@ public class RuntimeApiServer implements AutoCloseable {
         String failure = null;
         try {
             events.emit(new RunEvent.TurnStarted(input));
-            runResult = runner.run(threadId, input, events);
+            runResult = runner.run(threadId, input, events, active.context().budgetLimits());
             if (runResult == null) {
                 runResult = TurnRunner.TurnResult.completed("");
             }

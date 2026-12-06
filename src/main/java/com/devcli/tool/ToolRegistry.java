@@ -77,8 +77,6 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
     ContextProfile contextProfile = ContextProfile.from(null);
     BrowserGuard browserGuard;
     BrowserConnector browserConnector;
-    MemorySaver memorySaveHandler;
-    MemoryListHandler memoryListHandler;
     SkillRegistry skillRegistry;
     SkillContextBuffer skillContextBuffer;
 
@@ -306,12 +304,16 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
     @Override
     public com.devcli.tool.environment.ExecutionEnvironment executionEnvironment() { return executionEnvironment; }
 
+    public void setPreferenceObserver(Function<Map<String, String>, ToolOutput> observer) {
+        agentContextTools.bindPreferenceObserver(observer);
+    }
+
     public void setMemorySaveHandler(MemorySaver memorySaveHandler) {
-        this.memorySaveHandler = memorySaveHandler;
+        agentContextTools.memorySaveHandler = memorySaveHandler;
     }
 
     public void setMemoryListHandler(MemoryListHandler memoryListHandler) {
-        this.memoryListHandler = memoryListHandler;
+        agentContextTools.memoryListHandler = memoryListHandler;
     }
 
     public void setSkillRegistry(SkillRegistry skillRegistry) {
@@ -490,12 +492,6 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
         fileAccess.recordFileRead(safePath, content, stepId);
     }
 
-    @Override
-    public void recordCodeEvidence(Path safePath, String chunkType, String symbolName,
-                                   String symbolVersion, String sourceContent) {
-        fileAccess.recordCodeEvidence(safePath, chunkType, symbolName, symbolVersion, sourceContent);
-    }
-
     public void forgetStaleWriteScope(String stepId) {
         fileAccess.forgetStaleWriteScope(stepId);
     }
@@ -512,8 +508,8 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
     }
 
     @Override
-    public void recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId) {
-        fileAccess.recordFileWrite(displayPath, safePath, before, content, stepId);
+    public String recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId) {
+        return fileAccess.recordFileWrite(displayPath, safePath, before, content, stepId);
     }
 
     @Override
@@ -525,11 +521,6 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
 
     public Path contextProjectRoot() {
         return contextProjectRoot;
-    }
-
-    /** 项目内容成功落盘后发布索引失效；索引不可用不回滚已经完成的文件写入。 */
-    public void markRagIndexDirty(Collection<String> relativePaths) {
-        fileAccess.markRagIndexDirty(relativePaths);
     }
 
     /** 隔离工作区补丁归并到主项目后清理主 Registry 的只读结果缓存。 */
@@ -564,29 +555,31 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
     }
 
     @Override
-    public ToolOutput runApprovedCommand(String command, long timeoutSeconds, boolean unsandboxed, ToolExecutionContext executionContext) {
-        return executionCore.commands.execute(command, timeoutSeconds, unsandboxed, executionContext);
+    public ToolOutput runApprovedCommand(String command, String cwd, long timeoutSeconds,
+                                         ToolExecutionContext executionContext) {
+        return executionCore.executeCommandOutput(command, cwd, timeoutSeconds, executionContext);
     }
 
-    protected final boolean commandRunsWithoutIsolation(ToolExecutionPipeline.Context context) {
-        return executionCore.commands.runsWithoutIsolation(context);
+    protected final boolean commandExecutesOnHost() {
+        return executionEnvironment.commands().executesOnHost(
+                currentToolAccessScope() == ToolAccessScope.ISOLATED_PROJECT);
     }
 
     /** 所有入口共用审批阶段；基础注册表没有主机审批通道。 */
     protected ToolOutput reviewToolApproval(ToolExecutionPipeline.Context context, ToolExecutionPipeline.Chain chain) {
-        if (toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandRunsWithoutIsolation(context)) {
+        if (toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost()) {
             return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED, "主机命令没有审批处理器，未启动进程");
         }
         return chain.proceed(context);
     }
 
     protected final ToolOutput validateCommandRequest(ToolExecutionPipeline.Context context) {
-        return executionCore.commands.validate(context);
+        return executionCore.validateCommandRequest(context);
     }
     @Override
-    public MemorySaver memorySaveHandler() { return memorySaveHandler; }
+    public MemorySaver memorySaveHandler() { return agentContextTools.memorySaveHandler; }
     @Override
-    public MemoryListHandler memoryListHandler() { return memoryListHandler; }
+    public MemoryListHandler memoryListHandler() { return agentContextTools.memoryListHandler; }
     @Override
     public BrowserConnector browserConnector() { return browserConnector; }
     @Override
@@ -766,10 +759,6 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
         catalog.setMcpServerLifecycleVersion(serverName, lifecycleVersion);
     }
 
-    public String currentRagIndexEpochSnapshot() {
-        return fileAccess.currentRagIndexEpochSnapshot();
-    }
-
     public synchronized void replaceMcpToolsForServer(String serverName, List<McpToolDescriptor> newTools,
                                                       Function<McpToolDescriptor, Function<String, String>> invokerFactory) {
         catalog.replaceMcpToolsForServer(serverName, newTools, invokerFactory);
@@ -794,14 +783,7 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
         catalog.replaceContextualMcpToolOutputsForServer(serverName, newTools, lifecycleVersion, invokerFactory);
     }
 
-    /**
-     * 执行工具调用
-     *
-     * 危险工具（write_file / execute_command / create_project）会写一行审计：
-     * - 策略拦截（PathGuard / CommandGuard / 文件大小上限）→ deny
-     * - 普通异常 → error
-     * - 其他情况 → allow（仅表示工具调用真的发生过，工具内部的业务错误仍以返回字符串呈现给 LLM）
-     */
+    /** 通过统一工具管线执行单次调用并返回文本结果。 */
     public String executeTool(String name, String argumentsJson) {
         ToolResultSizeManager.resetTurnBudget();
         return executionPipeline.execute(name, argumentsJson, null).text();

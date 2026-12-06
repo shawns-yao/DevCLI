@@ -614,8 +614,6 @@ public class AgentOrchestrator {
             finalResultForSummary = executeSteps(steps, traceContext);
             return finalResultForSummary;
         } finally {
-            memoryManager.completeTask(sessionTaskId, userInput, finalResultForSummary,
-                    toolRegistry.getProjectPath());
             memoryManager.endTask(sessionTaskId);
             scheduleSessionPreSummaryMaintenance(userInput, finalResultForSummary);
         }

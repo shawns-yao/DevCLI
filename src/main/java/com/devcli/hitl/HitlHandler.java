@@ -25,7 +25,7 @@ public interface HitlHandler {
 
     /**
      * HITL 是否处于启用状态
-     * 如果未启用，调用方可以直接跳过审批流程
+     * 未启用表示无法取得人工确认，不代表授权执行。
      */
     boolean isEnabled();
 
@@ -37,10 +37,6 @@ public interface HitlHandler {
     void setEnabled(boolean enabled);
 
     default boolean isApprovedAllByTool(String toolName) {
-        return false;
-    }
-
-    default boolean isApprovedAllByServer(String serverName) {
         return false;
     }
 
@@ -57,11 +53,6 @@ public interface HitlHandler {
      * {@link #isApprovedAllByTool(String)}。默认返回空集合，便于不维护该状态的实现直接继承。</p>
      */
     default Set<String> approvedAllTools() {
-        return Set.of();
-    }
-
-    /** 当前「全部放行」缓存的只读快照（MCP server 维度）。 */
-    default Set<String> approvedAllServers() {
         return Set.of();
     }
 

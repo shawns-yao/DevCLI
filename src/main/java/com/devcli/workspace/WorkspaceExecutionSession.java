@@ -131,9 +131,6 @@ public final class WorkspaceExecutionSession implements AutoCloseable {
             if (result.applied()) {
                 parentToolRegistry.invalidateToolResultCache();
                 toolRegistry.contextVersionLedger().publishPatchSet(stepId, effectivePatchSet, projectRoot);
-                toolRegistry.markRagIndexDirty(effectivePatchSet.changes().stream()
-                        .map(PatchSet.FileChange::relativePath)
-                        .toList());
             }
             decision.accept(result);
             return result;

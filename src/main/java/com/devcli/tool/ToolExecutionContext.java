@@ -35,6 +35,10 @@ public record ToolExecutionContext(
         return cancellationToken.isCancelled();
     }
 
+    public boolean isTimedOut() {
+        return cancellation().map(value -> value.reason() == CancellationToken.Reason.TIMEOUT).orElse(false);
+    }
+
     public Optional<CancellationToken.Cancellation> cancellation() {
         return cancellationToken.cancellation();
     }

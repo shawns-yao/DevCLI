@@ -373,6 +373,12 @@ public final class ToolContract {
                                                      ToolPresentation presentation) {
             String result = output == null ? "" : output.text();
             List<com.devcli.llm.LlmClient.ContentPart> images = output == null ? List.of() : output.imageParts();
+            List<ToolSideChannel> channels = output == null ? List.of() : output.sideChannels();
+            if (output != null && !output.modifiedResources().isEmpty()) {
+                var withResources = new java.util.ArrayList<>(channels);
+                output.modifiedResources().forEach(path -> withResources.add(new ModifiedResource(path)));
+                channels = withResources;
+            }
             return new ToolExecutionResult(
                     invocation.id(),
                     invocation.name(),
@@ -383,8 +389,13 @@ public final class ToolContract {
                     output == null ? ToolErrorCode.NONE : output.errorCode(),
                     output != null && output.retryable(),
                     images,
-                    output == null ? List.of() : output.sideChannels(),
+                    channels,
                     presentation);
+        }
+
+        public List<String> modifiedResources() {
+            return sideChannels.stream().filter(ModifiedResource.class::isInstance)
+                    .map(ModifiedResource.class::cast).map(ModifiedResource::path).toList();
         }
 
         public static ToolExecutionResult failed(ToolInvocation invocation, String message) {

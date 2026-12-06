@@ -3,14 +3,12 @@ package com.devcli.tool;
 import com.devcli.policy.PathGuard;
 import com.devcli.lsp.LspDiagnosticReport;
 import com.devcli.lsp.LspManager;
-import com.devcli.rag.VectorStore;
 import com.devcli.policy.SensitivePathPolicy;
 import com.devcli.policy.WriteGlobSet;
 import com.devcli.policy.PolicyException;
 import com.devcli.snapshot.SnapshotService;
 
 import java.nio.file.Path;
-import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -18,13 +16,6 @@ import static com.devcli.tool.ToolContract.*;
 
 /** 项目文件访问、版本登记、写入观察与既有 LSP 诊断。 */
 final class ToolProjectAccess {
-    String currentRagIndexEpochSnapshot() {
-        try (com.devcli.rag.VectorStore store = new com.devcli.rag.VectorStore(registry.projectPath)) {
-            return store.currentIndexEpoch();
-        } catch (SQLException unavailable) {
-            return "none";
-        }
-    }
     private final ToolRegistry registry;
     ToolProjectAccess(ToolRegistry registry) { this.registry = registry; }
     /** 项目相对路径键；路径越界或无法解析时返回 null（调用方按人工审批处理）。 */
@@ -96,14 +87,6 @@ final class ToolProjectAccess {
     }
 
 
-    void recordCodeEvidence(Path safePath, String chunkType, String symbolName,
-                                   String symbolVersion, String sourceContent) {
-        String resourceKey = registry.contextResourceKey(safePath);
-        registry.contextVersionLedger.recordCodeEvidence(registry.currentResourceLeaseStep(), resourceKey,
-                registry.contextProjectRoot.resolve(resourceKey), chunkType, symbolName,
-                symbolVersion, sourceContent);
-    }
-
     /**
      * 步骤真正结束时清理其读取观察，避免长会话无界增长。
      *
@@ -128,7 +111,7 @@ final class ToolProjectAccess {
     }
 
 
-    void recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId) {
+    String recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId) {
         // 文件内容发生变化后，当前 Registry 中的内容型只读缓存不再可信。
         registry.toolResultCache.clear();
         if (stepId != null && !stepId.isBlank()) {
@@ -141,7 +124,6 @@ final class ToolProjectAccess {
             registry.contextVersionLedger.recordLocalWrite(stepId, resourceKey, safePath, before, content);
         } else {
             registry.contextVersionLedger.publishWrite(stepId, resourceKey, safePath, content);
-            registry.markRagIndexDirty(List.of(resourceKey));
         }
         try {
             registry.writeFileObserver.accept(displayPath, new String[]{before, content});
@@ -149,16 +131,7 @@ final class ToolProjectAccess {
             // observer 失败不能影响 write_file 主路径
         }
         runPostEditLspHook(displayPath, safePath);
-    }
-
-    /** 项目内容成功落盘后发布索引失效；索引不可用不回滚已经完成的文件写入。 */
-    void markRagIndexDirty(Collection<String> relativePaths) {
-        if (relativePaths == null || relativePaths.isEmpty()) return;
-        try (VectorStore store = new VectorStore(registry.contextProjectRoot.toString())) {
-            store.markDirtyFiles(relativePaths.stream().filter(Objects::nonNull).toList());
-        } catch (Exception e) {
-            ToolRegistry.log.warn("发布代码索引失效标记失败，检索时将回退实时候选校验: {}", e.getMessage());
-        }
+        return resourceKey;
     }
 
     /** 隔离工作区补丁归并到主项目后清理主 Registry 的只读结果缓存。 */

@@ -122,10 +122,6 @@ public class Agent implements AutoCloseable {
         this.toolRegistry.setContextProfile(memoryManager.getContextProfile());
     }
 
-    public void setMemoryCuratorClient(LlmClient curatorClient) {
-        memoryManager.setMemoryCuratorClient(curatorClient);
-    }
-
     /**
      * 注入历史对话（Runtime API 跨 turn 上下文重放）：消息插入到 system message 之后。
      * 仅允许在对话为空（只有 system message）时调用一次；已有对话内容时忽略并 warn，
@@ -319,12 +315,10 @@ public class Agent implements AutoCloseable {
         activeCancellationToken.set(inheritedToken);
         memoryManager.beginTask(sessionTaskId);
         memoryManager.setActiveProjectScope(toolRegistry.getProjectPath());
-        String result = "";
         try (var recording = conversation.recordTo(runEventSink)) {
-            result = runInternal(modelInput, initialToolChoice);
-            return result;
+            return runInternal(modelInput, initialToolChoice,
+                    new ReActDeliveryEvidence(Path.of(toolRegistry.getProjectPath()), userInput));
         } finally {
-            memoryManager.completeTask(sessionTaskId, userInput, result, toolRegistry.getProjectPath());
             memoryManager.endTask(sessionTaskId);
             historyCompactor.setSummaryCallGuard(null);
             historyCompactor.setSummaryUsageConsumer(null);
@@ -332,7 +326,8 @@ public class Agent implements AutoCloseable {
         }
     }
 
-    private String runInternal(String userInput, LlmClient.ToolChoice initialToolChoice) {
+    private String runInternal(String userInput, LlmClient.ToolChoice initialToolChoice,
+                               ReActDeliveryEvidence deliveryEvidence) {
         LlmClient.ToolChoice effectiveInitialToolChoice = initialToolChoice == null
                 ? LlmClient.ToolChoice.AUTO
                 : initialToolChoice;
@@ -359,8 +354,8 @@ public class Agent implements AutoCloseable {
         AgentStreamPresenter streamRenderer = AgentStreamPresenter.react(renderer());
 
         long startNanos = System.nanoTime();
-        AgentBudget budget = AgentBudget.fromLlmClient(llmClient);
-        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, budget, memoryManager);
+        AgentBudget budget = AgentBudget.forCurrentRun();
+        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, budget, llmClient, memoryManager);
         TraceContext traceContext = TraceContext.root("react");
         TurnExecutionMetrics metrics = new TurnExecutionMetrics();
         traceRecorder.record(traceContext, "run.start", java.util.Map.of(
@@ -369,8 +364,6 @@ public class Agent implements AutoCloseable {
         ));
         contextDiagnostics().pushStatus(renderer(), budget, startNanos, "running", permissionModeSupplier.get());
 
-        // 主退出条件 = LLM 自己决定（不再调用工具就返回）；
-        // budget 仅在 token 用尽 / 检测到死循环 / 超出硬轮数时兜底。
         LlmClient primaryClient = llmClient;
         Path projectRoot = Path.of(toolRegistry.getProjectPath());
         if (delegationState == null || !delegationState.belongsTo(projectRoot)) {
@@ -513,14 +506,17 @@ public class Agent implements AutoCloseable {
                     @Override
                     public List<ToolExecutionResult> executeTools(List<LlmClient.ToolCall> toolCalls,
                                                                   int iteration) {
-                        return executeToolCalls(toolCalls, iteration);
+                        return executeTools(toolCalls, iteration, null);
                     }
 
                     @Override
                     public List<ToolExecutionResult> executeTools(List<LlmClient.ToolCall> toolCalls,
                                                                   int iteration,
                                                                   com.devcli.tool.ToolContract.ToolSnapshot snapshot) {
-                        return executeToolCalls(toolCalls, iteration, snapshot);
+                        deliveryEvidence.beforeBatch(toolCalls, snapshot);
+                        List<ToolExecutionResult> results = executeToolCalls(toolCalls, iteration, snapshot);
+                        deliveryEvidence.observe(results);
+                        return results;
                     }
 
                     @Override
@@ -562,6 +558,8 @@ public class Agent implements AutoCloseable {
                         return toolRegistry.currentResourceLeaseStep();
                     }
 
+                    @Override public String completionBlocker() { return deliveryEvidence.complete(runEventSink); }
+
                     @Override
                     public String completed(LlmClient.ChatResponse response,
                                             AgentBudget currentBudget) {
@@ -583,6 +581,8 @@ public class Agent implements AutoCloseable {
 
                         if (streamRenderer.hasStreamedOutput()) {
                             streamRenderer.finish();
+                            String delivery = deliveryEvidence.completionReport();
+                            if (!delivery.isEmpty()) renderer().stream().println(delivery);
                             maintainSessionPreSummaryAfterTurn(
                                     metrics.toolCalls, metrics.largestToolResultChars, currentBudget);
                             return "";
@@ -592,7 +592,7 @@ public class Agent implements AutoCloseable {
                                 reasoningTranscript.toString(), response.content());
                         maintainSessionPreSummaryAfterTurn(
                                 metrics.toolCalls, metrics.largestToolResultChars, currentBudget);
-                        return finalResponse;
+                        return deliveryEvidence.appendTo(finalResponse);
                     }
 
                     @Override
@@ -600,20 +600,18 @@ public class Agent implements AutoCloseable {
                         log.info("ReAct run cancelled");
                         streamRenderer.finish();
                         contextDiagnostics().pushStatus(renderer(), currentBudget, startNanos, "idle", permissionModeSupplier.get());
-                        return "⏹️ 已取消当前任务。";
+                        return deliveryEvidence.interrupted("⏹️ 已取消当前任务。", runEventSink);
                     }
 
                     @Override
                     public String budgetExceeded(AgentBudget.ExitReason reason,
                                                  AgentBudget currentBudget) {
                         FailureFeedback feedback = FailureFeedback.forBudget(reason, currentBudget);
-                        log.warn("ReAct run exhausted budget: reason={}, iteration={}, tokens={}/{}",
-                                reason, currentBudget.iteration(),
-                                currentBudget.totalInputTokens() + currentBudget.totalOutputTokens(),
-                                currentBudget.tokenBudget());
+                        log.warn("ReAct run stopped: reason={}, iteration={}, newTokens={}",
+                                reason, currentBudget.iteration(), currentBudget.newTokens());
                         streamRenderer.finish();
                         contextDiagnostics().pushStatus(renderer(), currentBudget, startNanos, "idle", permissionModeSupplier.get());
-                        return "❌ " + feedback.render();
+                        return deliveryEvidence.stopped(feedback.renderStop(), runEventSink, conversation);
                     }
 
                     @Override
@@ -627,9 +625,10 @@ public class Agent implements AutoCloseable {
                         log.error("Execution failed in ReAct loop", error);
                         streamRenderer.finish();
                         contextDiagnostics().pushStatus(renderer(), currentBudget, startNanos, "idle", permissionModeSupplier.get());
-                        if (error instanceof AgentExecutionEngine.ToolTerminationUnconfirmed) return "❌ " + error.getMessage();
-                        return "❌ " + FailureFeedback.fromReason(
-                                "调用 LLM 失败: " + error.getMessage()).render();
+                        String reason = error instanceof AgentExecutionEngine.ToolTerminationUnconfirmed
+                                ? error.getMessage()
+                                : FailureFeedback.fromReason("调用 LLM 失败: " + error.getMessage()).render();
+                        return deliveryEvidence.interrupted("❌ " + reason, runEventSink);
                     }
                 }));
     }
@@ -778,7 +777,7 @@ public class Agent implements AutoCloseable {
 
     private com.devcli.memory.CompactBoundaryRuntimeState buildCompactBoundaryRuntimeState() {
         return AgentRuntimeSupport.buildCompactBoundaryRuntimeState(
-                memoryManager, toolRegistry, skillContextBuffer, false);
+                toolRegistry, skillContextBuffer, false);
     }
 
     private void maintainSessionPreSummaryAfterTurn(int turnToolCalls, int largestToolResultChars, AgentBudget budget) {
@@ -793,8 +792,7 @@ public class Agent implements AutoCloseable {
                         memoryManager.getContextProfile().historyTriggerTokens(
                                 TokenBudget.estimateToolDefinitionsTokens(toolRegistry.getToolDefinitions())),
                         budget::hasModelBudget,
-                        response -> budget.recordTokens(response.inputTokens(), response.outputTokens(),
-                                response.cachedInputTokens()));
+                        response -> budget.recordUsage(llmClient, response));
         future
                 .whenComplete((result, error) -> {
                     if (error != null) {
@@ -834,7 +832,7 @@ public class Agent implements AutoCloseable {
     }
 
     public com.devcli.memory.CompactionResult compactHistoryNow(int keepRecentTurns) {
-        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, AgentBudget.fromLlmClient(llmClient), memoryManager);
+        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, AgentBudget.forCurrentRun(), llmClient, memoryManager);
         int toolTokens = TokenBudget.estimateToolDefinitionsTokens(toolRegistry.getToolDefinitions());
         int trigger = memoryManager.getContextProfile().historyTriggerTokens(toolTokens);
         try (var recording = recordConversation()) {
@@ -892,10 +890,6 @@ public class Agent implements AutoCloseable {
             reasoningTranscript.append("\n\n");
         }
         reasoningTranscript.append(reasoningContent.trim());
-    }
-
-    private List<ToolExecutionResult> executeToolCalls(List<LlmClient.ToolCall> toolCalls, int iteration) {
-        return executeToolCalls(toolCalls, iteration, null);
     }
 
     private List<ToolExecutionResult> executeToolCalls(

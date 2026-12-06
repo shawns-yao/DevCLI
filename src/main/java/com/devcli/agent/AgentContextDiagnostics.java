@@ -199,14 +199,10 @@ final class AgentContextDiagnostics {
         try {
             String model = llmClient == null ? "—" : llmClient.getModelName();
             long totalTokens = budget == null ? 0L
-                    : (long) (budget.totalInputTokens() + budget.totalOutputTokens());
+                    : budget.totalInputTokens() + budget.totalOutputTokens();
             long contextWindow = llmClient == null ? 0L : llmClient.maxContextWindow();
             long elapsed = (System.nanoTime() - startNanos) / 1_000_000L;
-            String cost = budget == null ? null : com.devcli.context.TokenUsageFormatter.estimatedCostCny(
-                    llmClient,
-                    budget.totalInputTokens(),
-                    budget.totalOutputTokens(),
-                    budget.totalCachedInputTokens());
+            String cost = budget == null ? null : String.format(java.util.Locale.ROOT, "¥%.4f", budget.estimatedCostCny());
             renderer.updateStatus(com.devcli.render.StatusInfo.tokens(
                     model,
                     contextWindow,

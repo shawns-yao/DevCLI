@@ -116,6 +116,8 @@ public final class BuiltInToolPolicy {
         register(values, ToolEffect.LOCAL_CONTEXT, false, false,
                 Destructiveness.NONE, Idempotency.IDEMPOTENT, false, true, "delegate_control");
         register(values, ToolEffect.LOCAL_CONTEXT, false, false,
+                Destructiveness.NONE, Idempotency.IDEMPOTENT, false, true, "observe_preference");
+        register(values, ToolEffect.LOCAL_CONTEXT, false, false,
                 Destructiveness.NONE, Idempotency.NON_IDEMPOTENT, false, true, "update_plan");
         // 调度入口本身不授予权限；目标 MCP 工具重新进入完整执行管线。
         register(values, ToolEffect.LOCAL_CONTEXT, false, false,

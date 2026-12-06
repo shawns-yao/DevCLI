@@ -1,6 +1,5 @@
 package com.devcli.tool.command;
 
-import com.devcli.tool.ToolErrorCode;
 import com.devcli.tool.ToolExecutionContext;
 import com.devcli.tool.ToolOutput;
 import com.devcli.tool.CommandResultMetadata;
@@ -11,6 +10,11 @@ import java.nio.file.Path;
 @FunctionalInterface
 public interface CommandExecutionService {
     Result execute(Request request);
+
+    /** Unknown/custom backends are treated as host execution unless explicitly declared otherwise. */
+    default boolean executesOnHost(boolean sandboxRequired) {
+        return true;
+    }
 
     /** Isolation is independent of execution location; unknown backends fail closed. */
     default boolean providesIsolation(boolean sandboxRequired) {
@@ -49,17 +53,16 @@ public interface CommandExecutionService {
         public ToolOutput toToolOutput() {
             if (timedOut) {
                 return ToolOutput.timedOut(output)
-                        .withSideChannel(new CommandResultMetadata(exitCode, true, cancelled));
+                        .withSideChannel(new CommandResultMetadata(exitCode, true, cancelled, outputIncomplete));
             }
             if (cancelled) {
                 return ToolOutput.cancelled(output)
-                        .withSideChannel(new CommandResultMetadata(exitCode, false, true));
+                        .withSideChannel(new CommandResultMetadata(exitCode, false, true, outputIncomplete));
             }
-            String text = "命令执行完成 (exit code: " + exitCode + ")\n" + output;
-            ToolOutput result = exitCode == 0 && !outputIncomplete
-                    ? ToolOutput.success(text)
-                    : ToolOutput.error(ToolErrorCode.EXECUTION_FAILED, text, false);
-            result = result.withSideChannel(new CommandResultMetadata(exitCode, false, false));
+            String text = "命令执行完成 (exit code: " + exitCode + ")"
+                    + (outputIncomplete ? "，输出不完整" : "") + "\n" + output;
+            ToolOutput result = ToolOutput.success(text)
+                    .withSideChannel(new CommandResultMetadata(exitCode, false, false, outputIncomplete));
             if (artifact != null) result = result.withSideChannel(new ToolResultArtifact(
                     artifact.classification(), artifact.originalChars(), artifact.originalBytes(),
                     artifact.previewChars(), artifact.artifactRef(), artifact.nextCursor(), artifact.sha256(),
@@ -73,7 +76,12 @@ public interface CommandExecutionService {
     }
 
     record Request(String command, Path projectRoot, long timeoutSeconds,
-                   boolean sandboxRequired, ToolExecutionContext executionContext) {
+                   boolean sandboxRequired, ToolExecutionContext executionContext, Path relativeWorkingDirectory) {
+        public Request(String command, Path projectRoot, long timeoutSeconds, boolean sandboxRequired,
+                       ToolExecutionContext executionContext) {
+            this(command, projectRoot, timeoutSeconds, sandboxRequired, executionContext, Path.of(""));
+        }
+
         public Request(String command, Path projectRoot, long timeoutSeconds,
                        boolean sandboxRequired) {
             this(command, projectRoot, timeoutSeconds, sandboxRequired,
@@ -93,9 +101,18 @@ public interface CommandExecutionService {
             if (timeoutSeconds <= 0) {
                 throw new IllegalArgumentException("timeoutSeconds must be positive");
             }
+            relativeWorkingDirectory = relativeWorkingDirectory.normalize();
+            if (relativeWorkingDirectory.isAbsolute() || relativeWorkingDirectory.getRoot() != null
+                    || relativeWorkingDirectory.startsWith("..")) {
+                throw new com.devcli.policy.PolicyException("cwd 路径越界，必须使用项目内的相对目录");
+            }
             executionContext = executionContext == null
                     ? ToolExecutionContext.current("")
                     : executionContext;
+        }
+
+        public Path workingDirectory() {
+            return projectRoot.resolve(relativeWorkingDirectory);
         }
     }
 }

@@ -5,7 +5,6 @@ import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
 import com.devcli.image.ImageArtifactStore;
 import com.devcli.llm.LlmClient;
-import com.devcli.context.TokenUsageFormatter;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -46,9 +45,9 @@ final class ImageContextManager {
                                 LlmClient.Message.user(List.of(LlmClient.ContentPart.text("为这张图片写一条供后续会话恢复使用的客观描述。"), part)));
                         events.emit(RunEvent.ModelContext.from(0, request));
                         var response = client.chat(request, List.of(), LlmClient.StreamListener.NO_OP, LlmClient.ToolChoice.NONE);
-                        budget.recordTokens(response.inputTokens(), response.outputTokens(), response.cachedInputTokens());
+                        double estimatedCost = budget.recordUsage(client, response);
                         events.emit(new RunEvent.ModelUsage(response.inputTokens(), response.outputTokens(), response.cachedInputTokens(),
-                                TokenUsageFormatter.estimatedCostCnyValue(client, response.inputTokens(), response.outputTokens(), response.cachedInputTokens())));
+                                estimatedCost));
                         events.emit(new RunEvent.CustomMessage("image.description", response.content(), Map.of(
                                 "image_ref", saved.path(),
                                 "reasoning", response.reasoningContent() == null ? "" : response.reasoningContent())));

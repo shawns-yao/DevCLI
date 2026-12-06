@@ -20,22 +20,20 @@ public final class RunContext implements AutoCloseable {
     private final Path projectPath;
     private final CancellationToken cancellationToken;
     private final RecoveryEvidenceSink evidenceSink;
+    private final RunBudgetLimits budgetLimits;
     private final RunContext previous;
     private final Deque<AutoCloseable> ownedResources = new ArrayDeque<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    RunContext(Path projectPath, RunContext previous) {
-        this(projectPath, newRunId(), "", "main", RecoveryEvidenceSink.NO_OP, previous);
-    }
-
     RunContext(Path projectPath, String runId, String threadId, String branchId,
-               RecoveryEvidenceSink evidenceSink, RunContext previous) {
+               RecoveryEvidenceSink evidenceSink, RunBudgetLimits budgetLimits, RunContext previous) {
         this.runId = runId == null || runId.isBlank() ? newRunId() : runId.trim();
         this.threadId = threadId == null ? "" : threadId.trim();
         this.branchId = branchId == null || branchId.isBlank() ? "main" : branchId.trim();
         this.projectPath = Objects.requireNonNull(projectPath, "projectPath").toAbsolutePath().normalize();
         this.cancellationToken = new CancellationToken();
         this.evidenceSink = RecoveryEvidenceSink.safe(evidenceSink);
+        this.budgetLimits = budgetLimits;
         this.previous = previous;
     }
 
@@ -65,6 +63,10 @@ public final class RunContext implements AutoCloseable {
 
     public RecoveryEvidenceSink evidenceSink() {
         return evidenceSink;
+    }
+
+    public RunBudgetLimits budgetLimits() {
+        return budgetLimits;
     }
 
     public boolean isCancelled() {

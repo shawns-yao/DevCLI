@@ -2,6 +2,7 @@ package com.devcli.llm;
 
 import com.devcli.config.DevCliConfig;
 import com.devcli.config.ConfigResolver;
+import com.devcli.config.ModelEnvironment;
 
 public class LlmClientFactory {
 
@@ -15,6 +16,17 @@ public class LlmClientFactory {
         if (provider == null) return null;
 
         String normalized = ModelCapabilityRegistry.normalizeProvider(provider);
+        DevCliConfig.ProviderConfig configured = config.getProviders().get(normalized);
+        if ("openai".equals(normalized)
+                && (configured == null || configured.getApiKey() == null || configured.getApiKey().isBlank())) {
+            var endpoint = ModelEnvironment.active(ModelEnvironment.Purpose.CHAT);
+            if (endpoint != null) {
+                String key = endpoint.required("API_KEY");
+                String model = firstConfigured(modelOverride, endpoint.required("MODEL"));
+                return new OpenAiClient(key, model, endpoint.required("BASE_URL"),
+                        endpoint.value("CHANNEL", endpoint.value("GROUP", null)));
+            }
+        }
         String configuredProvider = provider.trim().toLowerCase();
         String apiKey = config.getApiKey(normalized);
         if ((apiKey == null || apiKey.isBlank()) && !configuredProvider.equals(normalized)) {

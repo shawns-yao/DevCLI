@@ -3,9 +3,10 @@ package com.devcli.agent;
 import com.devcli.concurrent.CancellationToken;
 import com.devcli.llm.LlmClient;
 import com.devcli.concurrent.BackgroundWorkers;
-import com.devcli.tool.ToolOutput;
+import com.devcli.tool.ToolErrorCode;
 import com.devcli.workspace.PatchSet;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -17,10 +18,11 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 /** 主会话持有的有界委派记录。运行配置和预算仍由每轮 DelegationSession 提供。 */
 final class DelegationState implements AutoCloseable {
@@ -32,9 +34,9 @@ final class DelegationState implements AutoCloseable {
     private final Path directory;
     private final Map<String, Snapshot> records = new LinkedHashMap<>();
     private final Map<String, Long> recordBytes = new LinkedHashMap<>();
-    private final Map<String, Background> active = new LinkedHashMap<>();
+    private final Map<String, ActiveTask> active = new LinkedHashMap<>();
     private final java.util.ArrayDeque<String> notifications = new java.util.ArrayDeque<>();
-    private ExecutorService workers;
+    private ThreadPoolExecutor workers;
     private boolean closed;
 
     record Snapshot(int version, String project, String report, Map<String, String> arguments,
@@ -48,7 +50,12 @@ final class DelegationState implements AutoCloseable {
         PatchSet patch() { return new PatchSet(changes); }
     }
 
-    private record Background(CancellationToken token, CompletableFuture<ToolOutput> result) { }
+    private static final class ActiveTask {
+        final CancellationToken token = new CancellationToken();
+        Instant queuedAt;
+        Instant startedAt;
+        Instant lastProgressAt;
+    }
 
     DelegationState(Path projectRoot) {
         this.projectRoot = projectRoot.toAbsolutePath().normalize();
@@ -87,6 +94,19 @@ final class DelegationState implements AutoCloseable {
     }
 
     synchronized void saveReport(String id, String report) {
+        ActiveTask task = active.get(id);
+        Instant queuedAt = task == null ? null : task.queuedAt;
+        if (queuedAt != null) {
+            try {
+                ObjectNode timed = (ObjectNode) JSON.readTree(report);
+                String status = timed.path("status").asText();
+                Instant finished = "queued".equals(status) || "running".equals(status) ? null : Instant.now();
+                addTiming(timed, task, queuedAt, finished);
+                report = timed.toString();
+            } catch (IOException e) {
+                throw new IllegalArgumentException("委派报告不是有效 JSON", e);
+            }
+        }
         Snapshot previous = records.get(id);
         Snapshot next = new Snapshot(1, projectRoot.toString(), report,
                 previous == null ? Map.of() : previous.arguments(),
@@ -96,6 +116,36 @@ final class DelegationState implements AutoCloseable {
         records.put(id, next);
         persist(id, next);
         trim();
+    }
+
+    synchronized ObjectNode status(String id) throws IOException {
+        String report = report(id);
+        if (report == null) return null;
+        ObjectNode view = (ObjectNode) JSON.readTree(report);
+        String status = view.path("status").asText();
+        if ("queued".equals(status) || "running".equals(status)) {
+            ActiveTask task = active.get(id);
+            if (task == null) {
+                view.put("status", "interrupted").put("error_code", ToolErrorCode.EXECUTION_FAILED.name())
+                        .put("summary", "子任务已经停止，未取得终态报告，请核对后续接或重新委派");
+            } else if (task.queuedAt != null) {
+                addTiming(view, task, task.queuedAt, null);
+            }
+        }
+        return view;
+    }
+
+    private static void addTiming(ObjectNode report, ActiveTask task, Instant queuedAt, Instant finished) {
+        Instant end = finished == null ? Instant.now() : finished;
+        Instant queueEnd = task.startedAt == null ? end : task.startedAt;
+        report.put("queued_at", queuedAt.toString())
+                .put("queue_wait_ms", Math.max(0, Duration.between(queuedAt, queueEnd).toMillis()));
+        if (task.startedAt != null) {
+            report.put("started_at", task.startedAt.toString())
+                    .put("run_duration_ms", Math.max(0, Duration.between(task.startedAt, end).toMillis()));
+        }
+        if (task.lastProgressAt != null) report.put("last_progress_at", task.lastProgressAt.toString());
+        if (finished != null) report.put("finished_at", finished.toString());
     }
 
     synchronized void saveRecovery(String id, Map<String, String> arguments,
@@ -196,59 +246,82 @@ final class DelegationState implements AutoCloseable {
 
     synchronized boolean reserve(String id) {
         if (closed || active.containsKey(id) || active.size() >= 64) return false;
-        active.put(id, new Background(new CancellationToken(), new CompletableFuture<>()));
+        active.put(id, new ActiveTask());
         return true;
     }
 
     synchronized void release(String id) {
-        Background task = active.remove(id);
-        if (task != null) task.token().close();
+        ActiveTask task = active.remove(id);
+        if (task != null) task.token.close();
         notifyAll();
     }
 
-    void launch(String id, CancellationToken parentToken, Function<CancellationToken, ToolOutput> action) {
-        Background task;
+    synchronized void markQueued(String id) { active.get(id).queuedAt = Instant.now(); }
+
+    synchronized void markStarted(String id, String report) {
+        ActiveTask task = active.get(id);
+        task.startedAt = Instant.now();
+        task.lastProgressAt = task.startedAt;
+        saveReport(id, report);
+    }
+
+    synchronized void markProgress(String id) {
+        ActiveTask task = active.get(id);
+        if (task != null) task.lastProgressAt = Instant.now();
+    }
+
+    void launch(String id, CancellationToken parentToken, Consumer<CancellationToken> action) {
+        ActiveTask task;
+        ThreadPoolExecutor pool;
         synchronized (this) {
             task = active.get(id);
             if (task == null || closed) throw new IllegalStateException("委派任务已关闭");
             if (workers == null) workers = BackgroundWorkers.create("devcli-delegate", 2, 8);
+            pool = workers;
         }
         CancellationToken.Registration registration = parentToken.onCancel(
-                c -> task.token().cancel(c.reason(), c.message()));
-        try {
-            workers.execute(() -> {
-                try {
-                    task.result().complete(action.apply(task.token()));
-                } catch (Throwable failure) {
-                    task.result().completeExceptionally(failure);
-                } finally {
-                    registration.close();
-                    synchronized (this) {
-                        if (notifications.size() == MAX_RECORDS) notifications.removeFirst();
-                        notifications.addLast(id);
-                        release(id);
-                    }
+                c -> task.token.cancel(c.reason(), c.message()));
+        Runnable job = () -> {
+            try {
+                action.accept(task.token);
+            } finally {
+                registration.close();
+                synchronized (this) {
+                    if (notifications.size() == MAX_RECORDS) notifications.removeFirst();
+                    notifications.addLast(id);
+                    release(id);
                 }
-            });
+            }
+        };
+        // remove 成功表示 Worker 尚未领取。走同一条取消收尾路径并立即释放排队位。
+        Runnable removeQueued = () -> {
+            if (pool.remove(job)) job.run();
+        };
+        try {
+            task.token.onCancel(c -> removeQueued.run());
+            pool.execute(job);
         } catch (RuntimeException e) {
             registration.close();
-            release(id);
             throw e;
         }
+        if (task.token.isCancelled()) removeQueued.run();
     }
 
     synchronized boolean isActive(String id) { return active.containsKey(id); }
 
-    synchronized CancellationToken token(String id) { return active.get(id).token(); }
+    synchronized CancellationToken token(String id) { return active.get(id).token; }
 
     synchronized void savePatch(String id, Map<String, String> arguments, PatchSet patch) throws IOException {
         Snapshot previous = records.get(id);
         saveRecovery(id, arguments, previous == null ? List.of() : previous.history(), patch);
     }
 
-    synchronized boolean cancel(String id) {
-        Background task = active.get(id);
-        return task != null && task.token().cancel(CancellationToken.Reason.USER, "用户取消了委派任务");
+    boolean cancel(String id) {
+        ActiveTask task;
+        synchronized (this) {
+            task = active.get(id);
+        }
+        return task != null && task.token.cancel(CancellationToken.Reason.USER, "用户取消了委派任务");
     }
 
     synchronized void await(String id, int seconds, CancellationToken caller) throws InterruptedException {
@@ -269,16 +342,20 @@ final class DelegationState implements AutoCloseable {
     }
 
     void cancelAll() {
-        synchronized (this) { active.values().forEach(t -> t.token().cancel()); }
+        List<ActiveTask> tasks;
+        synchronized (this) {
+            tasks = List.copyOf(active.values());
+        }
+        tasks.forEach(task -> task.token.cancel());
     }
 
     @Override public void close() {
-        ExecutorService pool;
+        ThreadPoolExecutor pool;
         synchronized (this) {
             closed = true;
-            cancelAll();
             pool = workers;
         }
+        cancelAll();
         if (pool != null) {
             pool.shutdown();
             try {

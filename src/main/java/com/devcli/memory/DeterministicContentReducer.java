@@ -14,7 +14,6 @@ import java.util.regex.Pattern;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.security.MessageDigest;
-import java.util.regex.Matcher;
 
 /** Classifies oversized context before semantic summarization. */
 public final class DeterministicContentReducer {
@@ -86,7 +85,6 @@ public final class DeterministicContentReducer {
             if (!symbols.isEmpty()) result.put("symbols", String.join(",", symbols));
             var location = Pattern.compile("(?m)\\b([^\\s:]+\\.java):(\\d+)(?::(\\d+))?").matcher(value);
             if (location.find()) result.put("compiler_location", location.group());
-            addVersionMetadata(result, value);
         } else if (kind == Kind.IMAGE) {
             var path = Pattern.compile("(?i)(?:path|src|url)\\s*[:=]\\s*([^\\s]+)").matcher(value);
             if (path.find()) result.put("image_source", path.group(1));
@@ -96,13 +94,6 @@ public final class DeterministicContentReducer {
             if (!imageHash.isBlank()) result.put("image_sha256", imageHash);
         }
         return Map.copyOf(result);
-    }
-
-    private static void addVersionMetadata(Map<String, String> result, String value) {
-        for (String key : List.of("rag_epoch", "index_epoch", "symbol_version", "classpath_epoch")) {
-            Matcher matcher = Pattern.compile("(?i)\\b" + key + "\\s*[:=]\\s*([^\\s,;]+)").matcher(value);
-            if (matcher.find()) result.put(key, matcher.group(1));
-        }
     }
 
     private static String imageBytesHash(String value, String source) {

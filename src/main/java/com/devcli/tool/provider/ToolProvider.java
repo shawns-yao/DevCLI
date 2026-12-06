@@ -77,7 +77,7 @@ public interface ToolProvider {
             }
         }
 
-        void recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId);
+        String recordFileWrite(String displayPath, Path safePath, String before, String content, String stepId);
 
         /**
          * 记录一次文件读取，供过期写入屏障比对版本。stepId 为空表示单 Agent 路径，不参与屏障。
@@ -85,11 +85,6 @@ public interface ToolProvider {
          * 默认空实现，保证既有 ToolContext 实现无需改动。
          */
         default void recordFileRead(Path safePath, String content, String stepId) {
-        }
-
-        /** 记录 search_code 返回的符号依赖，供写入前的确定性版本校验使用。 */
-        default void recordCodeEvidence(Path safePath, String chunkType, String symbolName,
-                                        String symbolVersion, String sourceContent) {
         }
 
         /**
@@ -116,7 +111,7 @@ public interface ToolProvider {
         String executeCommand(String command);
 
         /** 仅供已通过工具管线的执行器调度后端；运行时调用使用 ToolRegistry.executeCommandOutput。 */
-        ToolOutput runApprovedCommand(String command, long timeoutSeconds, boolean unsandboxed,
+        ToolOutput runApprovedCommand(String command, String cwd, long timeoutSeconds,
                                         ToolExecutionContext executionContext);
 
         ToolContract.MemorySaver memorySaveHandler();

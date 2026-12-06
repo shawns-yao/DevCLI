@@ -19,7 +19,7 @@ final class SessionEvidenceText {
         }
         if (commandMetadata != null
                 && (commandMetadata.timedOut() || commandMetadata.cancelled()
-                || commandMetadata.exitCode() != 0)) {
+                || commandMetadata.outputIncomplete() || commandMetadata.exitCode() != 0)) {
             return EvidenceKind.FAILURE;
         }
         String normalized = result == null ? "" : result.toLowerCase(Locale.ROOT);

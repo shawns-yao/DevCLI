@@ -49,13 +49,13 @@ final class AgentRuntimeSupport {
     }
 
     static void bindCompactionBudget(ConversationHistoryCompactor compactor,
-                                     AgentBudget budget,
+                                     AgentBudget budget, com.devcli.llm.LlmClient client,
                                      MemoryManager memoryManager) {
         if (compactor == null || budget == null) return;
         compactor.setSummaryCallGuard(budget::hasModelBudget);
         compactor.setSummaryUsageConsumer(response -> {
             if (response == null) return;
-            budget.recordTokens(response.inputTokens(), response.outputTokens(), response.cachedInputTokens());
+            budget.recordUsage(client, response);
             if (memoryManager != null) {
                 memoryManager.recordTokenUsage(response.inputTokens(), response.outputTokens(),
                         response.cachedInputTokens());
@@ -158,15 +158,11 @@ final class AgentRuntimeSupport {
     }
 
     static CompactBoundaryRuntimeState buildCompactBoundaryRuntimeState(
-            MemoryManager memoryManager,
             ToolRegistry toolRegistry,
             SkillContextBuffer skillContextBuffer,
             boolean entryState) {
         return new CompactBoundaryRuntimeState(
                 skillContextBuffer == null ? List.of() : skillContextBuffer.activeSkillNames(),
-                CompactBoundaryRuntimeState.mergeRagEpochSnapshots(
-                        memoryManager.currentRagEpochSnapshot(),
-                        toolRegistry.currentRagIndexEpochSnapshot()),
                 toolRegistry.mcpToolSnapshot(),
                 entryState);
     }

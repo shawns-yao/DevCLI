@@ -63,14 +63,15 @@ final class FailureFeedback {
     }
 
     static FailureFeedback forBudget(AgentBudget.ExitReason exitReason, AgentBudget budget) {
-        AgentBudget currentBudget = budget == null ? AgentBudget.fromSystemProperties() : budget;
+        AgentBudget currentBudget = budget == null ? AgentBudget.forCurrentRun() : budget;
         AgentBudget.ExitReason reason = exitReason == null
                 ? AgentBudget.ExitReason.HARD_ITERATION_LIMIT
                 : exitReason;
         return new FailureFeedback(
                 currentBudget.describeExit(reason),
                 Category.BUDGET_EXHAUSTED,
-                "缩小任务范围、明确优先级或补充关键上下文后重新提交");
+                currentBudget.interactive() ? "在当前对话输入「继续」，根据已有证据换一种方法"
+                        : "根据已有证据继续任务，必要时调整调用方上限");
     }
 
     FailureFeedback withRetryInstruction(String retryInstruction) {
@@ -92,6 +93,10 @@ final class FailureFeedback {
                     .append(action.instruction()).append('\n');
         }
         return rendered.toString().stripTrailing();
+    }
+
+    String renderStop() {
+        return "停止原因：" + reason + "\n下一步：" + actions.get(0).instruction();
     }
 
     RunEvent.FailureGuidance toRunEvent() {

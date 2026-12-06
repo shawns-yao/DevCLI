@@ -12,6 +12,7 @@ import java.util.Set;
 public final class SwitchableHitlHandler implements HitlHandler {
 
     private volatile HitlHandler delegate;
+    private final Set<String> approvedTools = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public SwitchableHitlHandler(HitlHandler delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -27,7 +28,13 @@ public final class SwitchableHitlHandler implements HitlHandler {
 
     @Override
     public ApprovalResult requestApproval(ApprovalRequest request) {
-        return delegate.requestApproval(request);
+        boolean perCall = request.singleDecisionOnly()
+                || request.sensitiveNotice() != null && !request.sensitiveNotice().isBlank();
+        if (!perCall && approvedTools.contains(request.toolName())) return ApprovalResult.approveAll();
+        ApprovalResult result = delegate.requestApproval(request);
+        if (perCall && result.isApprovedAll()) return ApprovalResult.reject("此操作仅允许单次确认");
+        if (!perCall && result.isApprovedAll()) approvedTools.add(request.toolName());
+        return result;
     }
 
     @Override
@@ -42,32 +49,22 @@ public final class SwitchableHitlHandler implements HitlHandler {
 
     @Override
     public boolean isApprovedAllByTool(String toolName) {
-        return delegate.isApprovedAllByTool(toolName);
-    }
-
-    @Override
-    public boolean isApprovedAllByServer(String serverName) {
-        return delegate.isApprovedAllByServer(serverName);
+        return toolName != null && approvedTools.contains(toolName);
     }
 
     @Override
     public void clearApprovedAll() {
-        delegate.clearApprovedAll();
+        approvedTools.clear();
     }
 
     @Override
     public Set<String> approvedAllTools() {
-        return delegate.approvedAllTools();
-    }
-
-    @Override
-    public Set<String> approvedAllServers() {
-        return delegate.approvedAllServers();
+        return Set.copyOf(approvedTools);
     }
 
     @Override
     public void clearApprovedAllForServer(String serverName) {
-        delegate.clearApprovedAllForServer(serverName);
+        approvedTools.removeIf(name -> name.startsWith("mcp__" + serverName + "__"));
     }
 
     @Override

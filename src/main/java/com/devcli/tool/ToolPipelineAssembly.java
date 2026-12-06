@@ -19,7 +19,7 @@ final class ToolPipelineAssembly {
         registry.executionPipeline.register(ToolExecutionPipeline.Stage.HITL, (context, chain) -> {
             ToolOutput stale = registry.catalog.definitions.bind(context, registry.activeMcpTool(context.name()));
             if (stale != null) return stale;
-            ToolOutput denied = registry.executionCore.commands.validate(context);
+            ToolOutput denied = registry.executionCore.validateCommandRequest(context);
             if (denied != null) registry.recordToolAudit(AuditLog.AuditEntry.denyByPolicy(
                     context.name(), context.argumentsJson(), denied.text(), 0), context);
             return denied == null ? registry.reviewToolApproval(context, chain) : denied;
@@ -98,8 +98,18 @@ final class ToolPipelineAssembly {
         registry.executionPipeline.register(ToolExecutionPipeline.Stage.CONTENT_REVIEW, (context, chain) -> {
             String name = context.name();
             if ("save_memory".equals(name)) {
+                JsonNode args = registry.executionCore.parseValidatedArguments(context.argumentsJson());
+                if (!"user_request".equals(args.path("intent").asText()) && "feedback".equals(args.path("type").asText())) {
+                    ToolOutput validation = registry.agentContextTools.validatePreferenceSave(args);
+                    if (validation.status() != ToolStatus.SUCCESS) return validation;
+                }
                 ToolOutput denial = registry.reviewMemorySave(context);
-                return denial == null ? chain.proceed(context) : denial;
+                if (denial != null) return denial;
+                if (!"user_request".equals(args.path("intent").asText()) && "feedback".equals(args.path("type").asText())) {
+                    ToolOutput validation = registry.agentContextTools.validatePreferenceSave(args);
+                    if (validation.status() != ToolStatus.SUCCESS) return validation;
+                }
+                return chain.proceed(context);
             }
             boolean web = "web_fetch".equals(name) || "web_search".equals(name);
             boolean mcp = registry.activeMcpTool(name) != null;

@@ -19,7 +19,6 @@ public record CompactBoundaryMetadata(
         int retainedMessages,
         int summaryChars,
         List<String> loadedSkills,
-        String ragEpoch,
         String mcpToolSnapshot,
         boolean postCompactRestoreEnabled,
         int protectedConstraints,
@@ -39,7 +38,6 @@ public record CompactBoundaryMetadata(
 
     public CompactBoundaryMetadata {
         loadedSkills = loadedSkills == null ? List.of() : List.copyOf(loadedSkills);
-        ragEpoch = blankToNone(ragEpoch);
         mcpToolSnapshot = blankToNone(mcpToolSnapshot);
         protectedConstraints = Math.max(0, protectedConstraints);
         restoredConstraints = Math.max(0, restoredConstraints);
@@ -65,7 +63,7 @@ public record CompactBoundaryMetadata(
             int retainedMessages,
             int summaryChars) {
         this(compactType, trigger, mode, preTokens, postTokens, originalMessages, rebuiltMessages,
-                retainedMessages, summaryChars, List.of(), "none", "none", false,
+                retainedMessages, summaryChars, List.of(), "none", false,
                 0, 0, "none", "none", 0, 0, "none", 0, 0, "none", "none");
     }
 
@@ -80,11 +78,10 @@ public record CompactBoundaryMetadata(
             int retainedMessages,
             int summaryChars,
             List<String> loadedSkills,
-            String ragEpoch,
             String mcpToolSnapshot,
             boolean postCompactRestoreEnabled) {
         this(compactType, trigger, mode, preTokens, postTokens, originalMessages, rebuiltMessages,
-                retainedMessages, summaryChars, loadedSkills, ragEpoch, mcpToolSnapshot,
+                retainedMessages, summaryChars, loadedSkills, mcpToolSnapshot,
                 postCompactRestoreEnabled, 0, 0, "none", "none", 0, 0, "none", 0, 0,
                 "none", "none");
     }
@@ -101,7 +98,6 @@ public record CompactBoundaryMetadata(
             int retainedMessages,
             int summaryChars,
             List<String> loadedSkills,
-            String ragEpoch,
             String mcpToolSnapshot,
             boolean postCompactRestoreEnabled,
             int protectedConstraints,
@@ -114,7 +110,7 @@ public record CompactBoundaryMetadata(
             long sourceEventStart,
             long sourceEventEnd) {
         this(compactType, trigger, mode, preTokens, postTokens, originalMessages,
-                rebuiltMessages, retainedMessages, summaryChars, loadedSkills, ragEpoch,
+                rebuiltMessages, retainedMessages, summaryChars, loadedSkills,
                 mcpToolSnapshot, postCompactRestoreEnabled, protectedConstraints,
                 restoredConstraints, semanticGuardStatus, sourceHash, sourceStart, sourceEnd,
                 projectionHash, sourceEventStart, sourceEventEnd, "none", "none");
@@ -141,7 +137,6 @@ public record CompactBoundaryMetadata(
                 + "retainedMessages=" + retainedMessages + "\n"
                 + "summaryChars=" + summaryChars + "\n"
                 + "loadedSkills=" + renderList(loadedSkills) + "\n"
-                + "ragEpoch=" + ragEpoch + "\n"
                 + "mcpToolSnapshot=" + mcpToolSnapshot + "\n"
                 + "postCompactRestore=" + (postCompactRestoreEnabled ? "enabled" : "disabled") + "\n"
                 + "protectedConstraints=" + protectedConstraints + "\n"
@@ -200,7 +195,6 @@ public record CompactBoundaryMetadata(
                     parseInt(values.get("retainedMessages")),
                     parseInt(values.get("summaryChars")),
                     parseList(values.get("loadedSkills")),
-                    blankToNone(values.get("ragEpoch")),
                     blankToNone(values.get("mcpToolSnapshot")),
                     "enabled".equalsIgnoreCase(values.getOrDefault("postCompactRestore", "disabled")),
                     parseIntOrDefault(values.get("protectedConstraints"), 0),

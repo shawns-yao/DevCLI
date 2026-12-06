@@ -2,7 +2,6 @@ package com.devcli.render;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.devcli.hitl.ApprovalPolicy;
 import com.devcli.hitl.ApprovalRequest;
 import com.devcli.hitl.ApprovalResult;
 import com.devcli.llm.LlmClient;
@@ -28,7 +27,6 @@ import java.util.Map;
  * <p>作为 inline 交互能力不可用时的纯文本回退基线。
  */
 public final class PlainRenderer implements Renderer {
-
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final PrintStream out;
@@ -151,9 +149,9 @@ public final class PlainRenderer implements Renderer {
                         ? "请选择：[y] 单次允许原文  [r] 脱敏后继续  [n/Enter] 拒绝"
                         : "请选择：[y] 单次允许原文  [n/Enter] 拒绝");
             } else if (sensitivePerCall) {
-                out.println("请选择操作：[y/Enter] 批准本次  [n] 拒绝  [s] 跳过  [m] 修改参数");
+                out.println("请选择操作：[y/Enter] 批准本次  [n] 拒绝  [s] 跳过");
             } else {
-                out.println("请选择操作：[y/Enter] 批准  [a] 全部放行  [n] 拒绝  [s] 跳过  [m] 修改参数");
+                out.println("请选择操作：[y/Enter] 批准  [a] 全部放行  [n] 拒绝  [s] 跳过");
             }
             out.print("> ");
             out.flush();
@@ -186,10 +184,10 @@ public final class PlainRenderer implements Renderer {
             switch (normalized) {
                 case "a" -> {
                     if (sensitivePerCall) {
-                        out.println("  敏感页面操作不支持全部放行，请选择 y/n/s/m");
+                        out.println("  敏感页面操作不支持全部放行，请选择 y/n/s");
                         continue;
                     }
-                    return promptApproveAllScope(request);
+                    return ApprovalResult.approveAll();
                 }
                 case "n" -> {
                     out.print("  拒绝原因（可直接回车跳过）：");
@@ -206,13 +204,7 @@ public final class PlainRenderer implements Renderer {
                     out.println("  已跳过本次操作");
                     return ApprovalResult.skip();
                 }
-                case "m" -> {
-                    ApprovalResult modified = promptModifiedArguments(request);
-                    if (modified != null) {
-                        return modified;
-                    }
-                }
-                default -> out.println("  ❓ 无法识别的选项：'" + input + "'，请输入 y/a/n/s/m 之一（Enter 等价于 y）");
+                default -> out.println("  ❓ 无法识别的选项：'" + input + "'，请输入 y/a/n/s 之一（Enter 等价于 y）");
             }
         }
         out.println("  [HITL] 连续多次无效输入，保守处理为拒绝");
@@ -253,61 +245,6 @@ public final class PlainRenderer implements Renderer {
         } catch (IOException | NumberFormatException e) {
             return -1;
         }
-    }
-
-    private ApprovalResult promptApproveAllScope(ApprovalRequest request) {
-        String mcpServer = ApprovalPolicy.mcpServerName(request.toolName());
-        if (mcpServer == null || mcpServer.isBlank()) {
-            out.println("  已批准，后续 " + request.toolName() + " 操作将自动通过");
-            return ApprovalResult.approveAll();
-        }
-
-        out.println("  全部放行范围：");
-        out.println("  [tool / Enter] 仅本工具 " + request.toolName());
-        out.println("  [server]       整个 MCP server " + mcpServer + "（连续浏览器操作推荐）");
-        out.print("> ");
-        out.flush();
-        String scope;
-        try {
-            scope = readInputLine();
-        } catch (IOException e) {
-            out.println("  读取范围失败，默认按工具维度放行");
-            scope = "";
-        }
-        String normalized = scope == null ? "" : scope.trim().toLowerCase();
-        if ("server".equals(normalized) || "s".equals(normalized)) {
-            out.println("  已批准，后续 MCP server " + mcpServer + " 的工具调用将自动通过");
-            return ApprovalResult.approveAllByServer();
-        }
-        out.println("  已批准，后续 " + request.toolName() + " 操作将自动通过");
-        return ApprovalResult.approveAll();
-    }
-
-    private ApprovalResult promptModifiedArguments(ApprovalRequest request) {
-        out.println("  当前参数：" + request.arguments());
-        out.print("  请输入修改后的参数（JSON 格式，空行则使用原始参数）：");
-        out.flush();
-
-        String modified;
-        try {
-            modified = readInputLine();
-        } catch (IOException e) {
-            out.println("  读取失败，回到主菜单");
-            return null;
-        }
-        if (modified == null || modified.isBlank()) {
-            out.println("  输入为空，改为批准原始参数");
-            return ApprovalResult.approve();
-        }
-
-        String trimmed = modified.trim();
-        try {
-            JSON.readTree(trimmed);
-        } catch (Exception e) {
-            out.println("  ❌ 修改后的参数不是合法 JSON：" + e.getMessage());
-            return null;
-        }
-        return ApprovalResult.modify(trimmed);
     }
 
     // ---- 工具标签格式化（与 Agent.printToolCalls 保持一致） ----

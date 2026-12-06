@@ -34,7 +34,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -276,31 +275,8 @@ public class SubAgent {
     private CompactBoundaryRuntimeState buildCompactBoundaryRuntimeState() {
         return new CompactBoundaryRuntimeState(
                 skillContextBuffer == null ? List.of() : skillContextBuffer.activeSkillNames(),
-                CompactBoundaryRuntimeState.mergeRagEpochSnapshots(
-                        extractRagEpochSnapshot(buildSessionMemory()),
-                        toolRegistry.currentRagIndexEpochSnapshot()),
                 toolRegistry.mcpToolSnapshot(),
                 false);
-    }
-
-    private static String extractRagEpochSnapshot(String sessionMemory) {
-        if (sessionMemory == null || sessionMemory.isBlank()) {
-            return "none";
-        }
-        LinkedHashSet<String> epochs = new LinkedHashSet<>();
-        for (String line : sessionMemory.split("\\R")) {
-            int idx = line.indexOf("indexEpoch=");
-            if (idx < 0) {
-                continue;
-            }
-            int start = idx + "indexEpoch=".length();
-            int end = line.indexOf(" | ", start);
-            String epoch = (end < 0 ? line.substring(start) : line.substring(start, end)).trim();
-            if (!epoch.isBlank()) {
-                epochs.add(epoch);
-            }
-        }
-        return epochs.isEmpty() ? "none" : String.join(", ", epochs);
     }
 
     private String buildRuleContext() {
@@ -419,14 +395,19 @@ public class SubAgent {
 
         AgentStreamPresenter streamRenderer = AgentStreamPresenter.subAgent(name, role, out);
 
-        AgentBudget budget = createExecutionBudget();
-        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, budget, null);
+        AgentBudget budget = AgentBudget.forCurrentRun();
+        AgentRuntimeSupport.bindCompactionBudget(historyCompactor, budget, llmClient, null);
         return new AgentExecutionEngine<AgentMessage>(
                 llmClient, budget, HookLifecycle.load(toolRegistry)).run(
                 new AgentExecutionEngine.Delegate<>() {
                     @Override
                     public com.devcli.event.ConversationJournal history() {
                         return history;
+                    }
+
+                    @Override
+                    public int maxIterations() {
+                        return role == AgentRole.REVIEWER ? resolveReviewerMaxIterations() : Integer.MAX_VALUE;
                     }
 
                     @Override
@@ -564,17 +545,15 @@ public class SubAgent {
                                                        AgentBudget currentBudget) {
                         streamRenderer.finish();
                         FailureFeedback feedback = FailureFeedback.forBudget(reason, currentBudget);
-                        log.warn("[{}] run exhausted budget: reason={}, iteration={}, tokens={}/{}",
-                                name, reason, currentBudget.iteration(),
-                                currentBudget.totalInputTokens() + currentBudget.totalOutputTokens(),
-                                currentBudget.tokenBudget());
+                        log.warn("[{}] run stopped: reason={}, iteration={}, newTokens={}",
+                                name, reason, currentBudget.iteration(), currentBudget.newTokens());
                         return AgentMessage.error(name, role, feedback.render());
                     }
 
                     @Override
                     public AgentMessage iterationLimitReached(AgentBudget currentBudget) {
-                        return budgetExceeded(
-                                AgentBudget.ExitReason.HARD_ITERATION_LIMIT, currentBudget);
+                        streamRenderer.finish();
+                        return AgentMessage.error(name, role, "达到角色轮数上限 " + maxIterations() + " 轮");
                     }
 
                     @Override
@@ -590,15 +569,6 @@ public class SubAgent {
     private boolean isReviewerFinalIteration(int iteration) {
         return role == AgentRole.REVIEWER
                 && iteration >= resolveReviewerMaxIterations();
-    }
-
-    private AgentBudget createExecutionBudget() {
-        AgentBudget base = AgentBudget.fromLlmClient(llmClient);
-        if (role != AgentRole.REVIEWER) {
-            return base;
-        }
-        return new AgentBudget(
-                base.tokenBudget(), base.stagnationWindow(), resolveReviewerMaxIterations());
     }
 
     static int resolveReviewerMaxIterations() {

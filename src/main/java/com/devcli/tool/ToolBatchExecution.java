@@ -329,13 +329,15 @@ final class ToolBatchExecution {
                         }
                         return null;
                     }));
-            if (callToken.cancellation().isPresent()) {
+            ToolOutput completed = output.get();
+            if (executionContext.isCancelled()
+                    && !(executionContext.isTimedOut() && completed.status() == ToolStatus.TIMEOUT)) {
                 return resultForCancellation(
                         invocation, callToken, executionContext.elapsedMillis(), snapshot);
             }
             return ToolExecutionResult.completed(
                     invocation,
-                    output.get(),
+                    completed,
                     executionContext.elapsedMillis(),
                     presentation(invocation, snapshot));
         } catch (com.devcli.event.RunEventSink.PersistenceFailure failure) {
