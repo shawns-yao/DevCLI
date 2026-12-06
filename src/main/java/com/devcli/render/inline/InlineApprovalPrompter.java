@@ -60,12 +60,8 @@ public final class InlineApprovalPrompter {
         out.println(request.toDisplayText());
 
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-            String optionsLine = request.hostExecution()
-                    ? request.hostConfirmationOptions()
-                    : request.singleDecisionOnly()
-                    ? (request.redactionAllowed()
-                    ? "[y] 单次允许原文  [r] 脱敏后继续  [n/Enter] 拒绝"
-                    : "[y] 单次允许原文  [n/Enter] 拒绝")
+            String optionsLine = request.singleDecisionOnly()
+                    ? request.singleDecisionOptions()
                     : sensitive
                     ? AnsiStyle.subtle("[y] approve  [n] reject  [s] skip")
                     : AnsiStyle.subtle("[y] approve  [a] all  [n] reject  [s] skip");

@@ -16,6 +16,9 @@ public final class TerminalMarkdownRenderer {
     private static final Pattern UNORDERED_LIST = Pattern.compile("^(\\s*)[-*+]\\s+(.*)$");
     private static final Pattern HEADING = Pattern.compile("^\\s{0,3}(#{1,6})\\s+(.*)$");
     private static final Pattern TABLE_SEPARATOR = Pattern.compile("^\\s*\\|?(\\s*:?-{3,}:?\\s*\\|)+\\s*:?-{3,}:?\\s*\\|?\\s*$");
+    private static final Pattern INLINE_CODE = Pattern.compile("(?<!`)(`+)(?!`)(.+?)(?<!`)\\1(?!`)");
+    private static final Pattern UNDERSCORE_EMPHASIS = Pattern.compile(
+            "(?<![\\p{L}\\p{N}_\\\\])(_{1,2})(?![\\s_])([^_]+?)(?<![\\s\\\\])\\1(?![\\p{L}\\p{N}_])");
     private static final int COMPACT_TABLE_MAX_CELL_LENGTH = 24;
     private static final int COMPACT_TABLE_MAX_TOTAL_WIDTH = 80;
 
@@ -309,16 +312,24 @@ public final class TerminalMarkdownRenderer {
             return "";
         }
 
-        String sanitized = value
+        var spans = INLINE_CODE.matcher(value);
+        StringBuilder sanitized = new StringBuilder(value.length());
+        int start = 0;
+        while (spans.find()) {
+            sanitized.append(stripTextMarkup(value.substring(start, spans.start())));
+            sanitized.append(spans.group(2));
+            start = spans.end();
+        }
+        sanitized.append(stripTextMarkup(value.substring(start)));
+        return sanitized.toString().stripTrailing();
+    }
+
+    private static String stripTextMarkup(String text) {
+        return UNDERSCORE_EMPHASIS.matcher(text).replaceAll("$2")
                 .replace("**", "")
-                .replace("__", "")
-                .replace("`", "")
                 .replace("~~", "")
                 .replace("*", "")
-                .replace("_", "");
-
-        sanitized = sanitized.replaceAll("\\[(.+?)]\\((.+?)\\)", "$1");
-        return sanitized.stripTrailing();
+                .replaceAll("\\[(.+?)]\\((.+?)\\)", "$1");
     }
 
     private String padRight(String value, int width) {

@@ -43,7 +43,15 @@ public record ApprovalRequest(
     }
 
     public boolean singleDecisionOnly() {
-        return contentReview || hostExecution || definitionReview || "save_memory".equals(toolName);
+        return contentReview || hostExecution || definitionReview || "save_memory".equals(toolName)
+                || "delete_files".equals(toolName) || "revert_turn".equals(toolName);
+    }
+
+    public String singleDecisionOptions() {
+        if (hostExecution) return hostConfirmationOptions();
+        return "请选择：[y] " + (contentReview ? "单次允许原文" : "允许本次")
+                + (redactionAllowed ? "  [r] 脱敏后继续" : "")
+                + "  [n/Enter] 拒绝";
     }
 
     public static ApprovalRequest mcpDefinition(String toolName, String arguments, String approvalId,

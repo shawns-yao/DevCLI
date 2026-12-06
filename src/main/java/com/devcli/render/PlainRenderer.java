@@ -139,12 +139,8 @@ public final class PlainRenderer implements Renderer {
 
         for (int attempt = 0; attempt < 5; attempt++) {
             out.println();
-            if (request.hostExecution()) {
-                out.println(request.hostConfirmationOptions());
-            } else if (request.singleDecisionOnly()) {
-                out.println(request.redactionAllowed()
-                        ? "请选择：[y] 单次允许原文  [r] 脱敏后继续  [n/Enter] 拒绝"
-                        : "请选择：[y] 单次允许原文  [n/Enter] 拒绝");
+            if (request.singleDecisionOnly()) {
+                out.println(request.singleDecisionOptions());
             } else if (sensitivePerCall) {
                 out.println("请选择操作：[y/Enter] 批准本次  [n] 拒绝  [s] 跳过");
             } else {
