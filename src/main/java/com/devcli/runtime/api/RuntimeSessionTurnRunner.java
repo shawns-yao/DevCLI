@@ -4,6 +4,7 @@ import com.devcli.agent.AgentTurnInbox;
 import com.devcli.agent.AgentBudget;
 import com.devcli.concurrent.CancellationContext;
 import com.devcli.concurrent.RunBudgetLimits;
+import com.devcli.hitl.HitlToolRegistry;
 import com.devcli.llm.LlmClient;
 import com.devcli.memory.CompactBoundaryMetadata;
 import com.devcli.runtime.AgentSessionRuntime;
@@ -12,6 +13,7 @@ import com.devcli.event.RunEventSink;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * Runtime API 的持久会话执行器：每个 thread 绑定一个 AgentSessionRuntime，
@@ -22,6 +24,7 @@ public final class RuntimeSessionTurnRunner implements TurnRunner, AutoCloseable
     private final RuntimeThreadStore store;
     private final Path projectPath;
     private final int checkpointTriggerTokens;
+    private final Supplier<HitlToolRegistry> tools;
     private record SessionKey(String threadId, String branchId) {}
     private final ConcurrentHashMap<SessionKey, AgentSessionRuntime> sessions = new ConcurrentHashMap<>();
 
@@ -31,11 +34,23 @@ public final class RuntimeSessionTurnRunner implements TurnRunner, AutoCloseable
 
     public RuntimeSessionTurnRunner(LlmClient llmClient, RuntimeThreadStore store,
                                     Path projectPath, int checkpointTriggerTokens) {
+        this(llmClient, store, projectPath, checkpointTriggerTokens, HitlToolRegistry::nonInteractive);
+    }
+
+    public RuntimeSessionTurnRunner(LlmClient llmClient, RuntimeThreadStore store, Path projectPath,
+                                    Supplier<HitlToolRegistry> tools) {
+        this(llmClient, store, projectPath, RuntimeCheckpointPolicy.configuredTriggerTokens(), tools);
+    }
+
+    private RuntimeSessionTurnRunner(LlmClient llmClient, RuntimeThreadStore store,
+                                     Path projectPath, int checkpointTriggerTokens,
+                                     Supplier<HitlToolRegistry> tools) {
         this.llmClient = java.util.Objects.requireNonNull(llmClient, "llmClient");
         this.store = java.util.Objects.requireNonNull(store, "store");
         this.projectPath = java.util.Objects.requireNonNull(projectPath, "projectPath")
                 .toAbsolutePath().normalize();
         this.checkpointTriggerTokens = Math.max(0, checkpointTriggerTokens);
+        this.tools = java.util.Objects.requireNonNull(tools, "tools");
     }
 
     @Override
@@ -137,12 +152,12 @@ public final class RuntimeSessionTurnRunner implements TurnRunner, AutoCloseable
 
     private AgentSessionRuntime restoreSession(String threadId) {
         AgentSessionRuntime session = AgentSessionRuntime.create(
-                llmClient, projectPath, RunEventSink.NO_OP);
+                llmClient, projectPath, RunEventSink.NO_OP, tools.get());
         RuntimeThreadStore.ContextView view = store.contextView(threadId);
         PreferenceObservations.bind(session.agent(), store, threadId, projectPath);
         session.agent().restoreConversation(view.conversationEvents(), view.messages());
         view.userInputs().forEach(session.agent()::recordUserIntent);
-        if (!view.messages().isEmpty()) session.agent().markTrustedIntentIncomplete();
+        if (view.trustedIntentIncomplete()) session.agent().markTrustedIntentIncomplete();
         AgentTurnInbox.Snapshot queued = store.queueSnapshot(threadId);
         queued.steering().forEach(item -> session.inbox().enqueueSteering(item.text()));
         queued.followUp().forEach(item -> session.inbox().enqueueFollowUp(item.text()));

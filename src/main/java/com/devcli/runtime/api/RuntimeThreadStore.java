@@ -87,6 +87,7 @@ public class RuntimeThreadStore implements RunStore {
             List<LlmClient.Message> messages,
             List<String> userInputs,
             List<RunEvent> conversationEvents,
+            boolean trustedIntentIncomplete,
             long lastCompletedEventId,
             Optional<RuntimeCheckpoint> checkpoint) {
         public ContextView {
@@ -669,12 +670,14 @@ public class RuntimeThreadStore implements RunStore {
         Optional<RuntimeCheckpoint> checkpoint = latestCheckpoint(threadId);
         long coveredThrough = checkpoint.map(RuntimeCheckpoint::coveredThroughEventId).orElse(0L);
         List<RuntimeEvent> visible = events(threadId, 0);
+        var context = ConversationReplay.context(visible, checkpoint.map(RuntimeCheckpoint::messages).orElse(List.of()), coveredThrough);
         long lastCompletedEventId = visible.stream().filter(event -> "turn.completed".equals(event.type()))
                 .mapToLong(RuntimeEvent::id).max().orElse(0L);
         return new ContextView(
-                ConversationReplay.context(visible, checkpoint.map(RuntimeCheckpoint::messages).orElse(List.of()), coveredThrough),
+                context,
                 ConversationReplay.userInputs(visible),
                 ConversationReplay.journalEvents(visible),
+                !context.isEmpty() && !ConversationReplay.hasCompleteUserInputs(visible),
                 lastCompletedEventId,
                 checkpoint);
     }

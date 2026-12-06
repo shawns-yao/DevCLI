@@ -1,6 +1,9 @@
 package com.devcli.cli;
 
 import com.devcli.config.DevCliConfig;
+import com.devcli.config.ProjectPermissionsStore;
+import com.devcli.hitl.HitlToolRegistry;
+import com.devcli.hitl.PermissionClassifier;
 import com.devcli.llm.LlmClient;
 import com.devcli.policy.PermissionMode;
 import org.jline.reader.LineReader;
@@ -8,6 +11,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -57,8 +61,7 @@ final class CliSettings {
     /**
      * 从用户级配置读取规则层。
      *
-     * <p>非法规则显式拒绝并整体降级为「无规则」：一条写错的规则如果被静默丢弃，用户会以为
-     * 拒绝规则在生效。语法与校验只保留在 {@code PermissionRule} 里，不在此重复。</p>
+     * <p>非法规则直接报告错误。语法与校验由 {@code PermissionRule} 负责。</p>
      *
      */
     static com.devcli.policy.PermissionRuleSet loadPermissionRules(DevCliConfig config) {
@@ -82,6 +85,21 @@ final class CliSettings {
             return PermissionMode.AUTO;
         }
         return PermissionMode.parse(permissions.getDefaultMode());
+    }
+
+    static HitlToolRegistry nonInteractiveTools(DevCliConfig config, PermissionClassifier classifier, Path project) {
+        try {
+            var permissions = ProjectPermissionsStore.openDefault();
+            String key = ProjectPermissionsStore.key(project);
+            var rules = loadPermissionRules(config);
+            var mode = startupPermissionMode(config);
+            var tools = HitlToolRegistry.nonInteractive().withPermissionRules(rules).withPermissionMode(mode)
+                    .withPermissionClassifier(classifier);
+            tools.setProjectPath(key);
+            return tools.withProjectPermissions(permissions, key);
+        } catch (IOException e) {
+            throw new UncheckedIOException("无法加载项目审批规则", e);
+        }
     }
 
     /**

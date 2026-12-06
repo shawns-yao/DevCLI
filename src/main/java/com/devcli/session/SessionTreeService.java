@@ -180,7 +180,7 @@ public final class SessionTreeService {
         RuntimeThreadStore.ContextView view = store.contextView(threadId);
         agent.restoreConversation(view.conversationEvents(), view.messages());
         view.userInputs().forEach(agent::recordUserIntent);
-        if (!view.messages().isEmpty()) agent.markTrustedIntentIncomplete();
+        if (view.trustedIntentIncomplete()) agent.markTrustedIntentIncomplete();
     }
 
     private void persistPointer() {

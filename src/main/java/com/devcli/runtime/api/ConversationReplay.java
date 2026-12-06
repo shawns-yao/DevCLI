@@ -66,6 +66,39 @@ final class ConversationReplay {
         return List.copyOf(inputs);
     }
 
+    /** 只接受可追溯到初始化和各原始回合的用户意图。投影本身不证明历史完整。 */
+    static boolean hasCompleteUserInputs(List<RuntimeEvent> events) {
+        boolean startedFromSystem = false;
+        var recordedTurns = new HashSet<String>();
+        for (RuntimeEvent event : events) {
+            switch (event.type()) {
+                case "context.seed" -> {
+                    var entries = data(event).path("entries");
+                    if (!entries.isArray() || entries.isEmpty()) return false;
+                    for (var entry : entries) {
+                        if (!"system".equals(entry.path("message").path("role").asText())) return false;
+                    }
+                    startedFromSystem = true;
+                }
+                case "turn.started" -> {
+                    var payload = data(event);
+                    String id = payload.path("turn_id").asText();
+                    if (!id.isBlank() && !payload.path("input").asText().isBlank()) recordedTurns.add(id);
+                }
+                case "model.message" -> {
+                    var payload = data(event);
+                    var message = payload.path("message");
+                    String source = message.path("source").asText();
+                    if ("USER".equals(source) && !recordedTurns.contains(payload.path("turn_id").asText())) return false;
+                    if (("STEERING".equals(source) || "FOLLOW_UP".equals(source))
+                            && message.path("content").asText().isBlank()) return false;
+                }
+                default -> { }
+            }
+        }
+        return startedFromSystem;
+    }
+
     private static List<LlmClient.Message> replay(List<RuntimeEvent> events,
                                                  List<LlmClient.Message> baseline, long after,
                                                  boolean original) {

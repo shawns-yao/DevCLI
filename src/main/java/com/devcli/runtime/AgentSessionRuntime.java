@@ -4,8 +4,11 @@ import com.devcli.agent.Agent;
 import com.devcli.agent.AgentTurnInbox;
 import com.devcli.concurrent.CancellationContext;
 import com.devcli.concurrent.RunContext;
+import com.devcli.hitl.HitlToolRegistry;
 import com.devcli.llm.LlmClient;
 import com.devcli.event.RunEventSink;
+import com.devcli.policy.PermissionMode;
+import com.devcli.tool.ToolContract.ToolAccessScope;
 import com.devcli.tool.ToolRegistry;
 
 import java.nio.file.Path;
@@ -33,12 +36,17 @@ public final class AgentSessionRuntime implements AutoCloseable {
 
     public static AgentSessionRuntime create(LlmClient llmClient, Path projectPath,
                                              RunEventSink eventSink) {
+        return create(llmClient, projectPath, eventSink, HitlToolRegistry.nonInteractive());
+    }
+
+    public static AgentSessionRuntime create(LlmClient llmClient, Path projectPath,
+                                             RunEventSink eventSink, HitlToolRegistry registry) {
         Objects.requireNonNull(llmClient, "llmClient");
         Path normalized = normalize(projectPath);
-        ToolRegistry registry = new ToolRegistry();
         registry.setProjectPath(normalized.toString());
         Agent agent = new Agent(llmClient, registry);
         agent.setRunEventSink(eventSink);
+        agent.setPermissionModeSupplier(() -> registry.currentPermissionMode().id());
         return new AgentSessionRuntime(agent, registry, normalized, true, true);
     }
 
@@ -131,7 +139,7 @@ public final class AgentSessionRuntime implements AutoCloseable {
             RunContext context = ownsContext ? CancellationContext.startRunContext(projectPath) : inherited;
             activeContext.set(context);
             try {
-                String output = agent.run(userInput, modelInput, LlmClient.ToolChoice.AUTO);
+                String output = runAgent(userInput, modelInput);
                 List<LlmClient.Message> history = agent.getConversationHistory();
                 RunResult result = new RunResult(resolveOutput(output, history), history, context.isCancelled(), output);
                 marker.complete(result);
@@ -186,7 +194,7 @@ public final class AgentSessionRuntime implements AutoCloseable {
         }
         activeContext.set(context);
         try {
-            String output = agent.run(prompt);
+            String output = runAgent(prompt, prompt);
             List<LlmClient.Message> history = agent.getConversationHistory();
             result.complete(new RunResult(resolveOutput(output, history), history, context.isCancelled(), output));
         } catch (Throwable error) {
@@ -200,6 +208,15 @@ public final class AgentSessionRuntime implements AutoCloseable {
                 CancellationContext.restore(workerPrevious);
             }
         }
+    }
+
+    private String runAgent(String userInput, String modelInput) {
+        if (agent.getToolRegistry() instanceof HitlToolRegistry approvals
+                && approvals.currentPermissionMode().capability() == PermissionMode.Capability.READ_ONLY) {
+            return approvals.runWithToolAccess(ToolAccessScope.READ_ONLY,
+                    () -> agent.run(userInput, modelInput, LlmClient.ToolChoice.AUTO));
+        }
+        return agent.run(userInput, modelInput, LlmClient.ToolChoice.AUTO);
     }
 
     @Override

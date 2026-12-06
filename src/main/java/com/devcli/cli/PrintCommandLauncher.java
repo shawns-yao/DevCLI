@@ -6,9 +6,6 @@ import com.devcli.concurrent.CancellationContext;
 import com.devcli.config.DevCliConfig;
 import com.devcli.event.RunEvent;
 import com.devcli.event.RunEventSink;
-import com.devcli.hitl.ApprovalRequest;
-import com.devcli.hitl.ApprovalResult;
-import com.devcli.hitl.HitlHandler;
 import com.devcli.hitl.HitlToolRegistry;
 import com.devcli.llm.LlmClient;
 import com.devcli.llm.LlmClientFactory;
@@ -51,20 +48,8 @@ final class PrintCommandLauncher {
     static int run(String prompt, LlmClient client, DevCliConfig config, Path project,
                    PrintStream output, PrintStream diagnostics) throws Exception {
         Usage usage = new Usage();
-        HitlHandler approvals = new HitlHandler() {
-            public ApprovalResult requestApproval(ApprovalRequest request) {
-                return ApprovalResult.reject("无交互模式无法取得单次审批，请预先配置允许规则");
-            }
-            public boolean isEnabled() { return false; }
-            public void setEnabled(boolean enabled) { }
-        };
-        try (HitlToolRegistry tools = new HitlToolRegistry(approvals)
-                .withPermissionRules(CliSettings.loadPermissionRules(config))
-                .withPermissionMode(CliSettings.startupPermissionMode(config))
-                .withPermissionClassifier(CliSettings.permissionClassifier(new AtomicReference<>(client)))) {
-            tools.setProjectPath(project.toAbsolutePath().normalize().toString());
-            tools.withProjectPermissions(com.devcli.config.ProjectPermissionsStore.openDefault(),
-                    com.devcli.config.ProjectPermissionsStore.key(project));
+        var classifier = CliSettings.permissionClassifier(new AtomicReference<>(client));
+        try (HitlToolRegistry tools = CliSettings.nonInteractiveTools(config, classifier, project)) {
             try (var store = RuntimeCommandLauncher.openRuntimeStore();
                  var run = CancellationContext.startRunContext(project, AgentBudget.unattendedLimits());
                  Agent agent = new Agent(client, tools);
@@ -76,12 +61,10 @@ final class PrintCommandLauncher {
                 rules.reloadFiles(project.toAbsolutePath().normalize());
                 agent.setRuleContextSupplier(rules::renderForPrompt);
                 agent.setRunEventSink(RunEventSink.composite(usage, CliApplication.TRACE_SINK));
-                var scope = tools.currentPermissionMode().capability() == com.devcli.policy.PermissionMode.Capability.READ_ONLY
-                        ? com.devcli.tool.ToolContract.ToolAccessScope.READ_ONLY : com.devcli.tool.ToolContract.ToolAccessScope.FULL;
                 String threadId = store.createThread();
                 AgentSessionRuntime.RunResult result = com.devcli.runtime.api.ConversationTurnRecorder.run(
                         agent, store, threadId, "react", prompt, prompt,
-                        () -> tools.runWithToolAccess(scope, () -> session.runBlocking(prompt)),
+                        () -> session.runBlocking(prompt),
                         AgentSessionRuntime.RunResult::output);
                 String status = result.cancelled() ? "cancelled"
                         : usage.state == RunEvent.ExecutionState.COMPLETED ? "completed" : "failed";

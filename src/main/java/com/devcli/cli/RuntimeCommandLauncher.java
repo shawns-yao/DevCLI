@@ -41,8 +41,9 @@ final class RuntimeCommandLauncher {
         int port = parsePort(args, 8080);
         try {
             RuntimeThreadStore store = new RuntimeThreadStore(RuntimeThreadStore.defaultDbPath());
+            Path project = Path.of(".").toAbsolutePath().normalize();
             RuntimeSessionTurnRunner turnRunner = new RuntimeSessionTurnRunner(
-                    client, store, Path.of("."));
+                    client, store, project, () -> CliSettings.nonInteractiveTools(config, null, project));
             RuntimeApiServer server = new RuntimeApiServer(
                     store,
                     turnRunner,
