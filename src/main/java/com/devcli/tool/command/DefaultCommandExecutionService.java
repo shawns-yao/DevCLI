@@ -47,7 +47,7 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
         this(Config.resolve(System.getProperties(), System.getenv()));
     }
 
-    private DefaultCommandExecutionService(Config config) {
+    DefaultCommandExecutionService(Config config) {
         this(new HostBackend(), new DockerBackend(config), config);
     }
 
@@ -214,13 +214,23 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
     private static final class HostBackend implements Backend {
         @Override
         public Result execute(Request request) {
+            List<String> query = HostWarnCommandPolicy.gitMetadataQuery(request.command());
+            if (!query.isEmpty()) {
+                List<String> invocation = new ArrayList<>();
+                invocation.add(GitExecutable.find(request.projectRoot()));
+                invocation.add("--no-pager");
+                invocation.addAll(query);
+                return runProcess(invocation, request, false);
+            }
             return runProcess(hostShellCommand(
                     request.command(), isWindows(), request.sandboxRequired()), request, false);
         }
+
     }
 
     private static final class DockerBackend implements Backend {
         private final Config config;
+        private volatile boolean imageReady;
 
         private DockerBackend(Config config) {
             this.config = config;
@@ -228,6 +238,15 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
 
         @Override
         public Result execute(Request request) {
+            if (!imageReady) {
+                try {
+                    requireLocalImage(config);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return Result.cancelled("用户取消了此次工具调用");
+                }
+                imageReady = true;
+            }
             String containerName = newContainerName();
             return runProcess(dockerCommand(request, config, containerName), request, true,
                     () -> removeDockerContainer(config, containerName));
@@ -475,6 +494,37 @@ public final class DefaultCommandExecutionService implements CommandExecutionSer
                 externalCleanup.run();
             }
         };
+    }
+
+    /**
+     * 首次使用前确认 Docker 服务可连接且镜像已在本地。服务未运行时 {@code docker run} 以 1 退出，
+     * 与被执行命令自身的失败无法区分，因此在执行前单独检查；不可用时不执行命令，也不回退主机。
+     */
+    private static void requireLocalImage(Config config) throws InterruptedException {
+        Process probe;
+        try {
+            ProcessBuilder builder = new ProcessBuilder(config.dockerBinary(), "image", "inspect",
+                    "--format", "{{.Id}}", config.image()).redirectErrorStream(true);
+            CommandEnvironment.filter(builder.environment());
+            probe = builder.start();
+        } catch (IOException e) {
+            throw new IllegalStateException("命令沙箱不可用：无法启动 Docker 客户端 " + e.getMessage(), e);
+        }
+        if (!probe.waitFor(30, TimeUnit.SECONDS)) {
+            probe.destroyForcibly();
+            throw new IllegalStateException("命令沙箱不可用：Docker 30 秒内没有响应");
+        }
+        if (probe.exitValue() != 0) {
+            String detail;
+            try {
+                detail = new String(probe.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip()
+                        .lines().findFirst().orElse("exit " + probe.exitValue());
+            } catch (IOException e) {
+                throw new IllegalStateException("命令沙箱不可用：Docker 检查以 " + probe.exitValue() + " 退出", e);
+            }
+            throw new IllegalStateException("命令沙箱不可用：" + detail + "。请启动 Docker，或用 "
+                    + SANDBOX_IMAGE_PROPERTY + " 指定本地已有的镜像；隔离子任务的命令不会回退到主机执行");
+        }
     }
 
     private static void removeDockerContainer(Config config, String containerName) {

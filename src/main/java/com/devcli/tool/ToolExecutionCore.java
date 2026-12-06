@@ -126,6 +126,11 @@ final class ToolExecutionCore {
         if (approvalProject != null && !approvalProject.equals(registry.projectPath)) {
             return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED, "审批期间项目路径已改变，请在新项目重新发起调用");
         }
+        Path approvalCwd = context.attribute("approval.cwd", Path.class);
+        if (approvalCwd != null && !approvalCwd.equals(registry.resolveSafePath(
+                registry.parsedArgumentsOf(context).path("cwd").asText(".")))) {
+            return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED, "审批期间命令工作目录已改变，请重新确认");
+        }
         var deletion = context.attribute(com.devcli.tool.provider.DeleteFilesTool.PLAN_ATTRIBUTE,
                 com.devcli.tool.provider.DeleteFilesTool.Plan.class);
         if (deletion != null) {

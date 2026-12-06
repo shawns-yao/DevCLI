@@ -159,6 +159,7 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
         new com.devcli.tool.provider.ImageToolProvider().register(this);
         new GrepToolProvider().register(this);
         new com.devcli.tool.provider.GlobToolProvider().register(this);
+        new com.devcli.tool.provider.GitQueryToolProvider().register(this);
         new ShellToolProvider().register(this);
         new ProjectToolProvider().register(this);
         new WebToolProvider().register(this);

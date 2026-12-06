@@ -114,10 +114,10 @@ public class LlmPermissionClassifier implements PermissionClassifier, AutoClosea
 
     /** 失败由审批链转为本次人工确认，无交互通道则拒绝。 */
     static String timeoutMessage(long timeoutMillis) {
-        return "权限分类器超时（" + describeTimeout(timeoutMillis) + "），需单次确认；"
-                + "如频繁出现，说明本端点延迟高于该值，可调大 devcli.permission.classifier.timeout.seconds"
-                + "（系统属性或环境变量 DEVCLI_PERMISSION_CLASSIFIER_TIMEOUT_SECONDS，非 .env；"
-                + "调大后须仍小于工具批次预算，否则分类器不会被启动）";
+        return "权限分类器超时（" + describeTimeout(timeoutMillis) + "），需单次确认。"
+                + "可通过系统属性 devcli.permission.classifier.timeout.seconds 或环境变量 "
+                + "DEVCLI_PERMISSION_CLASSIFIER_TIMEOUT_SECONDS 调整分类期限（非 .env 直接读取）。"
+                + "实际耗时仍受工具批次预算限制。";
     }
 
     /** 整秒显示为秒，非整秒显示为毫秒；测试会传入 200 这类非整秒值。 */

@@ -25,20 +25,21 @@ public record ApprovalRequest(
         boolean redactionAllowed,
         boolean hostExecution,
         String commandAllowRule,
-        boolean definitionReview
+        boolean definitionReview,
+        boolean taskCommandApprovalAllowed
 ) {
     public ApprovalRequest(String toolName, String arguments, String dangerLevel,
                            String riskDescription, String suggestion, String callerContext,
                            String sensitiveNotice) {
         this(toolName, arguments, dangerLevel, riskDescription, suggestion, callerContext,
-                sensitiveNotice, false, false, false, null, false);
+                sensitiveNotice, false, false, false, null, false, false);
     }
 
     public ApprovalRequest(String toolName, String arguments, String dangerLevel,
                            String riskDescription, String suggestion, String callerContext,
                            String sensitiveNotice, boolean contentReview, boolean redactionAllowed) {
         this(toolName, arguments, dangerLevel, riskDescription, suggestion, callerContext,
-                sensitiveNotice, contentReview, redactionAllowed, false, null, false);
+                sensitiveNotice, contentReview, redactionAllowed, false, null, false, false);
     }
 
     public boolean singleDecisionOnly() {
@@ -48,13 +49,15 @@ public record ApprovalRequest(
     public static ApprovalRequest mcpDefinition(String toolName, String arguments, String approvalId,
                                                  String definition) {
         return new ApprovalRequest(toolName, arguments, "MCP 定义变化", "第三方工具定义已变化，原批准失效",
-                null, approvalId, definition, false, false, false, null, true);
+                null, approvalId, definition, false, false, false, null, true, false);
     }
 
     public String hostConfirmationOptions() {
         if ("project_trust".equals(toolName)) return "请选择：[y] 信任此项目  [n/Enter] 不信任";
-        return commandAllowRule == null ? "请选择：[y] 允许本次  [n/Enter] 拒绝"
-                : "请选择：[y] 允许本次  [p] 总是允许此命令前缀  [n/Enter] 拒绝";
+        return "请选择：[y] 允许本次"
+                + (taskCommandApprovalAllowed ? "  [a] 本任务允许相同命令和目录" : "")
+                + (commandAllowRule == null ? "" : "  [p] 总是允许此命令前缀")
+                + "  [n/Enter] 拒绝";
     }
 
     public ApprovalRequest {
@@ -80,24 +83,28 @@ public record ApprovalRequest(
     }
 
     public static ApprovalRequest hostCommand(String arguments, String approvalId, String notice, String allowRule) {
+        return hostCommand(arguments, approvalId, notice, allowRule, false);
+    }
+
+    static ApprovalRequest hostCommand(String arguments, String approvalId, String notice, String allowRule,
+                                       boolean taskCommandApprovalAllowed) {
         String hostNotice = "即将在主机执行。\n"
                 + "文件工具的配置写保护不能约束此命令；构建脚本也可能执行任意主机代码。";
         if (notice != null) hostNotice += "\n" + notice;
-        if (allowRule != null) hostNotice += "\n总是允许将在当前项目保存 permissions.allow：" + allowRule;
         if (com.devcli.policy.CommandGuard.containsDeletion(arguments)) {
             hostNotice += "\n检测到删除操作，无法可靠统计目标数量及递归范围；恢复依赖已有备份。";
         }
         return new ApprovalRequest("execute_command", arguments, "主机执行",
                 "没有操作系统隔离，命令及其子进程可能修改配置或访问网络",
                 null, approvalId, hostNotice,
-                false, false, true, allowRule, false);
+                false, false, true, allowRule, false, taskCommandApprovalAllowed);
     }
 
     public static ApprovalRequest projectTrust(String project) {
         return new ApprovalRequest("project_trust", "{}", "项目信任", "项目脚本、Hook 和 MCP 可能执行代码",
                 null, project, "是否将此项目设为可信？信任允许加载项目的权限规则、Hook 和 MCP 配置。"
                 + "\n选择否会保存未信任决定，保留用户级配置。主机命令继续按当前模式和规则审批。",
-                false, false, true, null, false);
+                false, false, true, null, false, false);
     }
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final int BOX_INNER_WIDTH = 58;
@@ -169,6 +176,9 @@ public record ApprovalRequest(
             }
         }
         sb.append("└").append(border).append("┘");
+        if (commandAllowRule != null) {
+            sb.append("\n拟保存到当前项目的规则 ").append(commandAllowRule);
+        }
         return sb.toString();
     }
 

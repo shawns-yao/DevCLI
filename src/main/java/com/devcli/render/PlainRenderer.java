@@ -135,9 +135,6 @@ public final class PlainRenderer implements Renderer {
         boolean sensitivePerCall = request.sensitiveNotice() != null && !request.sensitiveNotice().isBlank();
         out.println();
         out.println("────────── ⚠️  HITL 审批请求 ──────────");
-        if (sensitivePerCall) {
-            out.println("⚠️  " + request.sensitiveNotice());
-        }
         out.println(request.toDisplayText());
 
         for (int attempt = 0; attempt < 5; attempt++) {
@@ -171,6 +168,7 @@ public final class PlainRenderer implements Renderer {
             String normalized = input.trim().toLowerCase();
             if (request.singleDecisionOnly()) {
                 if ("p".equals(normalized) && request.commandAllowRule() != null) return ApprovalResult.approvePrefix();
+                if ("a".equals(normalized) && request.taskCommandApprovalAllowed()) return ApprovalResult.approveAll();
                 if ("y".equals(normalized)) return ApprovalResult.approve();
                 if ("r".equals(normalized) && request.redactionAllowed()) return ApprovalResult.redact();
                 if (normalized.isEmpty() || "n".equals(normalized)) return ApprovalResult.reject("用户拒绝本次操作");

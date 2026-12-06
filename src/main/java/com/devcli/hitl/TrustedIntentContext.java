@@ -28,7 +28,9 @@ public final class TrustedIntentContext {
             for (LlmClient.Message message : history) {
                 String entry = entry(message);
                 if (entry == null) continue;
-                if (entry.length() + 1 > MAX_TOTAL_CHARS - used) throw new IncompleteContextException();
+                if (entry.length() + 1 > MAX_TOTAL_CHARS - used) {
+                    throw new IncompleteContextException("可信用户意图超过审批的 " + MAX_TOTAL_CHARS + " 字符预算，请确认本次操作");
+                }
                 entries.add(entry);
                 used += entry.length() + 1;
             }
@@ -76,7 +78,11 @@ public final class TrustedIntentContext {
     /** 不允许将缺失约束的投影当作完整授权上下文。 */
     public static final class IncompleteContextException extends IllegalStateException {
         public IncompleteContextException() {
-            super("可信用户意图超出预算或历史已缺失，无法安全自动审批；请单次确认此操作");
+            this("部分用户原文无法恢复，请确认本次操作");
+        }
+
+        private IncompleteContextException(String message) {
+            super(message);
         }
     }
 

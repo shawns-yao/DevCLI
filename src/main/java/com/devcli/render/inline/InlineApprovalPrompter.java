@@ -57,9 +57,6 @@ public final class InlineApprovalPrompter {
         boolean sensitive = request.sensitiveNotice() != null && !request.sensitiveNotice().isBlank();
         out.println();
         out.println(AnsiStyle.heading("⚠️  HITL 审批"));
-        if (sensitive) {
-            out.println("  " + request.sensitiveNotice());
-        }
         out.println(request.toDisplayText());
 
         for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -88,6 +85,7 @@ public final class InlineApprovalPrompter {
 
             if (request.singleDecisionOnly()) {
                 if (ch == 'p' && request.commandAllowRule() != null) return ApprovalResult.approvePrefix();
+                if (ch == 'a' && request.taskCommandApprovalAllowed()) return ApprovalResult.approveAll();
                 if (ch == 'y') return ApprovalResult.approve();
                 if (ch == 'r' && request.redactionAllowed()) return ApprovalResult.redact();
                 if (ch == 'n' || ch == '\n' || ch == '\r') return ApprovalResult.reject("用户拒绝本次操作");

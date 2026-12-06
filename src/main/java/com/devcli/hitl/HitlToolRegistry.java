@@ -2,6 +2,7 @@ package com.devcli.hitl;
 
 import static com.devcli.tool.ToolContract.*;
 import com.devcli.browser.BrowserCheckResult;
+import com.devcli.concurrent.CancellationContext;
 import com.devcli.policy.AuditLog;
 import com.devcli.policy.PermissionEvaluator;
 import com.devcli.policy.PermissionMode;
@@ -11,7 +12,10 @@ import com.devcli.tool.ToolExecutionPipeline;
 import com.devcli.tool.ResourceLeaseMaintenance;
 import com.devcli.tool.ToolOutput;
 import com.devcli.tool.ToolRegistry;
+import com.devcli.tool.command.DefaultCommandExecutionService;
+import com.devcli.tool.command.HostWarnCommandPolicy;
 import com.devcli.tool.provider.DeleteFilesTool;
+import com.devcli.tool.provider.GitQueryToolProvider;
 import com.devcli.config.ConfigResolver;
 import com.devcli.policy.CommandGuard;
 
@@ -107,6 +111,18 @@ public class HitlToolRegistry extends ToolRegistry {
         this(hitlHandler, new ReentrantLock(true));
     }
 
+    public static HitlToolRegistry nonInteractive() {
+        return new HitlToolRegistry(new HitlHandler() {
+            public ApprovalResult requestApproval(ApprovalRequest request) {
+                return ApprovalResult.reject("无交互模式无法取得单次审批");
+            }
+
+            public boolean isEnabled() { return false; }
+
+            public void setEnabled(boolean enabled) { }
+        }).withPermissionMode(PermissionMode.AUTO);
+    }
+
     /**
      * 装配用户规则层。默认空集合，此时规则层完全不参与判定。
      *
@@ -194,7 +210,9 @@ public class HitlToolRegistry extends ToolRegistry {
     protected ToolOutput reviewToolApproval(ToolExecutionPipeline.Context context, ToolExecutionPipeline.Chain chain) {
         String name = context.name();
         boolean approvalRequired = requiresApproval(name);
-        boolean host = toolEffect(name) == ToolEffect.HOST_PROCESS && commandExecutesOnHost();
+        boolean commandTool = toolEffect(name) == ToolEffect.HOST_PROCESS;
+        boolean host = commandTool && commandExecutesOnHost();
+        String command = commandTool ? parsedArgumentsOf(context).path("command").asText() : "";
         if (host) context.putAttribute("approval.project", getProjectPath());
         ApprovalGate.Result gate = ApprovalGate.decide(name, parsedArgumentsOf(context), currentTaskGrant(), approvalPathScope);
         if (gate.decision() == ApprovalGate.Decision.DENY) return denyPolicy(context, gate.reason());
@@ -205,6 +223,12 @@ public class HitlToolRegistry extends ToolRegistry {
                 ApprovalGate.resourceValues(name, parsedArgumentsOf(context), approvalPathScope), activeRules,
                 host || currentPermissionMode() == PermissionMode.AUTO);
         if (rules.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return denyPolicy(context, rules.reason());
+        if (GitQueryToolProvider.NAME.equals(name)) {
+            var shellRules = PermissionEvaluator.evaluate("execute_command",
+                    java.util.List.of(GitQueryToolProvider.equivalentShellQueries(parsedArgumentsOf(context))), activeRules, true);
+            if (shellRules.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return denyPolicy(context, shellRules.reason());
+            if (shellRules.outcome() == PermissionEvaluator.Outcome.SOFT_DENY) rules = shellRules;
+        }
 
         if (mcpDefinitionNeedsApproval(context)) {
             return askOrDeny(context, chain, "MCP 描述、schema 或 annotations 已变化，必须重新单次确认。\n"
@@ -221,8 +245,7 @@ public class HitlToolRegistry extends ToolRegistry {
         if (deletion != null && (deletion.changes().size() >= deleteApprovalThreshold || !authorized)) {
             return askOrDeny(context, chain, deletion.notice());
         }
-        if (toolEffect(name) == ToolEffect.HOST_PROCESS
-                && CommandGuard.containsDeletion(parsedArgumentsOf(context).path("command").asText())) {
+        if (commandTool && CommandGuard.containsDeletion(command)) {
             return askOrDeny(context, chain, "检测到命令删除操作，必须单次确认；无法可靠统计目标数量及递归范围。优先使用 delete_files 提供明确文件清单。");
         }
         if ("revert_turn".equals(name)) {
@@ -238,25 +261,53 @@ public class HitlToolRegistry extends ToolRegistry {
             hitlHandler.onTaskGrantAllow(name, allowedByRules ? rules.reason() : gate.reason());
             return chain.proceed(context);
         }
+        boolean localHostCommand = host && currentToolAccessScope() == ToolAccessScope.FULL
+                && executionEnvironment().commands() instanceof DefaultCommandExecutionService;
+        if (localHostCommand && !HostWarnCommandPolicy.gitMetadataQuery(command).isEmpty()) {
+            context.putAttribute(PIPELINE_APPROVAL_SOURCE, "git_metadata_query");
+            hitlHandler.onTaskGrantAllow(name, "已放行可信项目的 Git 元数据查询");
+            return chain.proceed(context);
+        }
         if (!approvalRequired) return chain.proceed(context);
         if (currentPermissionMode().autoAllows(name)) {
             context.putAttribute(PIPELINE_APPROVAL_SOURCE, "permission_mode");
             hitlHandler.onTaskGrantAllow(name, currentPermissionMode().autoAllowReason());
             return chain.proceed(context);
         }
+        var taskCommand = localHostCommand ? repeatableTaskCommand(context, command) : null;
+        if (taskCommand != null) {
+            var approvals = (SwitchableHitlHandler) hitlHandler;
+            String approvalId = approvals.approvalInTask(taskCommand);
+            if (approvalId != null) {
+                context.putAttribute(PIPELINE_APPROVAL_ID, approvalId);
+                context.putAttribute(PIPELINE_APPROVAL_SOURCE, "task_command_approval");
+                context.putAttribute("approval.cwd", taskCommand.cwd());
+                hitlHandler.onTaskGrantAllow(name, "已批准本任务在相同目录重复执行该命令");
+                return chain.proceed(context);
+            }
+        }
         if (currentPermissionMode() == PermissionMode.AUTO) {
             try {
                 context.putAttribute("approval.trusted.intent", trustedIntentContext.get());
             } catch (TrustedIntentContext.IncompleteContextException incomplete) {
                 context.putAttribute("approval.intent.incomplete", Boolean.TRUE);
-                return askOrDeny(context, chain, incomplete.getMessage());
+                return askOrDeny(context, chain, incomplete.getMessage(), false, taskCommand);
             }
         }
-        if (hitlHandler.isApprovedAllByTool(name)) {
+        if (!host && hitlHandler.isApprovedAllByTool(name)) {
             context.putAttribute(PIPELINE_APPROVAL_SOURCE, "hitl_reused");
             return chain.proceed(context);
         }
-        return askOrClassify(context, chain);
+        return askOrClassify(context, chain, host ? gate.reason() : null, taskCommand);
+    }
+
+    private SwitchableHitlHandler.TaskCommand repeatableTaskCommand(ToolExecutionPipeline.Context context,
+                                                                   String command) {
+        var run = CancellationContext.currentRun();
+        if (run == null || !(hitlHandler instanceof SwitchableHitlHandler)
+                || !HostWarnCommandPolicy.canRepeatAfterApproval(command)) return null;
+        var cwd = resolveSafePath(parsedArgumentsOf(context).path("cwd").asText("."));
+        return new SwitchableHitlHandler.TaskCommand(run.runId(), resolveSafePath("."), cwd, command);
     }
 
     private ToolOutput denyPolicy(ToolExecutionPipeline.Context context, String reason) {
@@ -276,19 +327,28 @@ public class HitlToolRegistry extends ToolRegistry {
      */
     private ToolOutput askOrDeny(ToolExecutionPipeline.Context context,
                                  ToolExecutionPipeline.Chain chain,
-                                 String sensitiveNotice) {
+                                 String notice) {
+        return askOrDeny(context, chain, notice, false, null);
+    }
+
+    private ToolOutput askOrDeny(ToolExecutionPipeline.Context context,
+                                 ToolExecutionPipeline.Chain chain,
+                                 String notice, boolean suggestCommandPrefix,
+                                 SwitchableHitlHandler.TaskCommand taskCommand) {
         String denial = currentPermissionMode().denyReason();
         boolean canAsk = hitlHandler != null && hitlHandler.isEnabled();
         if (denial.isEmpty() && canAsk) {
-            return executeAfterExplicitApproval(context, chain, sensitiveNotice);
+            return executeAfterExplicitApproval(context, chain, notice, suggestCommandPrefix, taskCommand);
         }
         String reason = denial.isEmpty()
                 ? "当前没有可用的审批通道（HITL 关闭），未获授权的动作不能放行"
                 : denial;
+        if (notice != null && !notice.isBlank()) {
+            reason += "。" + com.devcli.policy.SensitiveDataRedactor.redact(notice);
+        }
         recordToolAudit(AuditLog.AuditEntry.denyByPolicy(
                 context.name(), context.argumentsJson(), reason, 0L), context);
-        return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED,
-                "[模式] 已拒绝：" + reason + "；改用 /mode default 可恢复逐个询问");
+        return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED, "[模式] 已拒绝：" + reason);
     }
 
     /**
@@ -301,25 +361,18 @@ public class HitlToolRegistry extends ToolRegistry {
      * 这些刻意不可免除的硬要求。</p>
      */
     private ToolOutput askOrClassify(ToolExecutionPipeline.Context context,
-                                     ToolExecutionPipeline.Chain chain) {
+                                     ToolExecutionPipeline.Chain chain,
+                                     String hostApprovalReason,
+                                     SwitchableHitlHandler.TaskCommand taskCommand) {
         PermissionClassifier classifier = permissionClassifier;
         if (currentPermissionMode().askPolicy() != PermissionMode.AskPolicy.AUTO) {
-            return askOrDeny(context, chain, null);
+            return askOrDeny(context, chain, hostApprovalReason, true, taskCommand);
         }
         if (classifier == null) {
             return askOrDeny(context, chain, "权限分类器未装配，请确认本次操作。");
         }
-        long remainingNanos = context.executionContext().remainingNanos();
-        long classifierBudgetNanos = TimeUnit.MILLISECONDS.toNanos(
-                Math.max(0L, classifier.decisionTimeoutMillis()));
-        if (remainingNanos != Long.MAX_VALUE
-                && classifierBudgetNanos > 0L
-                && remainingNanos < classifierBudgetNanos) {
-            return askOrDeny(context, chain,
-                    "工具剩余时间不足以覆盖权限分类器超时预算，未启动分类器请求；"
-                            + "可调小 devcli.permission.classifier.timeout.seconds"
-                            + "（当前分类器预算 " + TimeUnit.NANOSECONDS.toSeconds(classifierBudgetNanos)
-                            + " 秒，工具剩余 " + TimeUnit.NANOSECONDS.toSeconds(remainingNanos) + " 秒）");
+        if (context.executionContext().remainingNanos() == 0) {
+            return ToolOutput.timedOut("审批期限已到，未执行");
         }
         PermissionClassifier.Verdict verdict;
         try {
@@ -333,7 +386,7 @@ public class HitlToolRegistry extends ToolRegistry {
             return askOrDeny(context, chain, "权限分类失败，请确认本次操作：" + failure.getMessage());
         }
         if (verdict.decision() == PermissionClassifier.Decision.ASK) {
-            return askOrDeny(context, chain, "权限分类需要确认：" + verdict.reason());
+            return askOrDeny(context, chain, "权限分类需要确认：" + verdict.reason(), false, taskCommand);
         }
         if (verdict.decision() == PermissionClassifier.Decision.DENY) {
             recordToolAudit(AuditLog.AuditEntry.denyByPolicy(context.name(), context.argumentsJson(),
@@ -423,7 +476,8 @@ public class HitlToolRegistry extends ToolRegistry {
 
     private ToolOutput executeAfterExplicitApproval(ToolExecutionPipeline.Context context,
                                                     ToolExecutionPipeline.Chain chain,
-                                                    String sensitiveNotice) {
+                                                    String sensitiveNotice, boolean suggestCommandPrefix,
+                                                    SwitchableHitlHandler.TaskCommand taskCommand) {
         long start = System.nanoTime();
         String originalArguments = context.argumentsJson();
         String approvalId = context.invocationId() + "/approval";
@@ -435,11 +489,14 @@ public class HitlToolRegistry extends ToolRegistry {
                 context.name(), originalArguments, approvalId, sensitiveNotice);
         boolean host = toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost();
         if (host) {
-            String rule = trustedProject() && sensitiveNotice == null
+            String rule = trustedProject() && suggestCommandPrefix
                     ? com.devcli.policy.CommandPermissionRules.suggestedRule(parsedArgumentsOf(context).path("command").asText()) : null;
             var display = ((com.fasterxml.jackson.databind.node.ObjectNode) parsedArgumentsOf(context)).deepCopy();
-            display.put("working_directory", resolveSafePath(display.path("cwd").asText(".")).toString());
-            request = ApprovalRequest.hostCommand(display.toString(), approvalId, sensitiveNotice, rule);
+            var cwd = taskCommand == null ? resolveSafePath(display.path("cwd").asText(".")) : taskCommand.cwd();
+            display.put("working_directory", cwd.toString());
+            context.putAttribute("approval.cwd", cwd);
+            request = ApprovalRequest.hostCommand(display.toString(), approvalId, sensitiveNotice, rule,
+                    taskCommand != null);
         }
         boolean incompleteIntent = Boolean.TRUE.equals(context.attribute("approval.intent.incomplete", Boolean.class));
         if (incompleteIntent && !host) {
@@ -465,11 +522,14 @@ public class HitlToolRegistry extends ToolRegistry {
         if (context.executionContext().isCancelled()) return ToolOutput.cancelled("审批期间已取消，未执行");
         if (context.executionContext().remainingNanos() == 0) return ToolOutput.timedOut("审批期间期限已到，未执行");
 
+        boolean approvedExactCommand = taskCommand != null && result != null && result.isApprovedAll();
         if (result == null || result.isRedacted()
                 || (host && result.decision() != ApprovalResult.Decision.APPROVED
                 && result.decision() != ApprovalResult.Decision.APPROVED_PREFIX
+                && !approvedExactCommand
                 && !result.isRejected())
-                || (incompleteIntent && result.decision() != ApprovalResult.Decision.APPROVED)
+                || (incompleteIntent && result.isApproved()
+                && result.decision() != ApprovalResult.Decision.APPROVED && !approvedExactCommand)
                 || (definitionReview && result.isApproved()
                 && result.decision() != ApprovalResult.Decision.APPROVED)) {
             return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED,
@@ -503,7 +563,11 @@ public class HitlToolRegistry extends ToolRegistry {
         context.putAttribute(PIPELINE_APPROVAL_ID, approvalId);
         context.putAttribute(PIPELINE_APPROVAL_SOURCE, AuditLog.APPROVER_HITL);
         if (definitionReview) acknowledgeMcpDefinition(context);
-        return chain.proceed(context);
+        ToolOutput output = chain.proceed(context);
+        if (approvedExactCommand && output.isSuccess()) {
+            ((SwitchableHitlHandler) hitlHandler).approveInTask(taskCommand, approvalId);
+        }
+        return output;
     }
 
     private static long elapsedMillis(long startNanos) {

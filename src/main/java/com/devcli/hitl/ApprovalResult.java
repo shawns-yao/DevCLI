@@ -5,7 +5,7 @@ package com.devcli.hitl;
  *
  * 决策类型：
  * - APPROVED:      批准执行，使用原始参数
- * - APPROVED_ALL:  批准本次任务后续同一工具操作
+ * - APPROVED_ALL:  批准本次任务的重复操作，范围由请求限定为同一工具或同一命令和目录
  * - REJECTED:      拒绝执行，Agent 收到拒绝通知后可重新规划
  * - SKIPPED:       跳过本步骤，继续后续操作
  */

@@ -58,13 +58,9 @@ public class TerminalHitlHandler implements HitlHandler {
      */
     @Override
     public synchronized ApprovalResult requestApproval(ApprovalRequest request) {
-        boolean sensitivePerCall = request.sensitiveNotice() != null && !request.sensitiveNotice().isBlank();
         // 显著的视觉分隔符，避免审批框被误认为属于上游的"回复"区
         out.println();
         out.println("────────── ⚠️  HITL 审批请求 ──────────");
-        if (sensitivePerCall) {
-            out.println("⚠️  " + request.sensitiveNotice());
-        }
         out.println(request.toDisplayText());
 
         return promptUntilDecision(request);
@@ -106,6 +102,7 @@ public class TerminalHitlHandler implements HitlHandler {
             String normalized = input.trim().toLowerCase();
             if (request.singleDecisionOnly()) {
                 if ("p".equals(normalized) && request.commandAllowRule() != null) return ApprovalResult.approvePrefix();
+                if ("a".equals(normalized) && request.taskCommandApprovalAllowed()) return ApprovalResult.approveAll();
                 if ("y".equals(normalized)) return ApprovalResult.approve();
                 if ("r".equals(normalized) && request.redactionAllowed()) return ApprovalResult.redact();
                 if (normalized.isEmpty() || "n".equals(normalized)) return ApprovalResult.reject("用户拒绝本次操作");

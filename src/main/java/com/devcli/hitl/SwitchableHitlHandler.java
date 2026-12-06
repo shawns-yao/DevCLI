@@ -1,7 +1,10 @@
 package com.devcli.hitl;
 
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Delegates HITL interaction to the currently active UI implementation.
@@ -12,7 +15,10 @@ import java.util.Set;
 public final class SwitchableHitlHandler implements HitlHandler {
 
     private volatile HitlHandler delegate;
-    private final Set<String> approvedTools = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Set<String> approvedTools = ConcurrentHashMap.newKeySet();
+    private final Map<TaskCommand, String> approvedCommands = new ConcurrentHashMap<>();
+
+    record TaskCommand(String runId, Path project, Path cwd, String command) { }
 
     public SwitchableHitlHandler(HitlHandler delegate) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -32,7 +38,9 @@ public final class SwitchableHitlHandler implements HitlHandler {
                 || request.sensitiveNotice() != null && !request.sensitiveNotice().isBlank();
         if (!perCall && approvedTools.contains(request.toolName())) return ApprovalResult.approveAll();
         ApprovalResult result = delegate.requestApproval(request);
-        if (perCall && result.isApprovedAll()) return ApprovalResult.reject("此操作仅允许单次确认");
+        if (perCall && result.isApprovedAll() && !request.taskCommandApprovalAllowed()) {
+            return ApprovalResult.reject("此操作仅允许单次确认");
+        }
         if (!perCall && result.isApprovedAll()) approvedTools.add(request.toolName());
         return result;
     }
@@ -55,7 +63,12 @@ public final class SwitchableHitlHandler implements HitlHandler {
     @Override
     public void clearApprovedAll() {
         approvedTools.clear();
+        approvedCommands.clear();
     }
+
+    String approvalInTask(TaskCommand command) { return approvedCommands.get(command); }
+
+    void approveInTask(TaskCommand command, String approvalId) { approvedCommands.put(command, approvalId); }
 
     @Override
     public Set<String> approvedAllTools() {

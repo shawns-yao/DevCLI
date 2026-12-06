@@ -3,6 +3,7 @@ package com.devcli.tool.command;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * HOST_RESTRICTED（兼容 HOST_WARN）的命令白名单，不隔离项目构建代码。
@@ -16,8 +17,31 @@ public final class HostWarnCommandPolicy {
             "clean", "validate", "compile", "test-compile", "test", "package", "verify");
     private static final Set<String> READ_ONLY_GIT_COMMANDS = Set.of(
             "status", "diff", "log", "show", "rev-parse", "ls-files", "grep");
+    private static final Set<List<String>> GIT_METADATA_QUERIES = Set.of(
+            List.of("remote"), List.of("remote", "-v"), List.of("remote", "--verbose"),
+            List.of("branch", "--show-current"), List.of("rev-parse", "--show-toplevel"),
+            List.of("rev-parse", "--is-inside-work-tree"));
+    private static final Pattern REPEATABLE_PROJECT_CHECK = Pattern.compile(
+            "(?:mvn(?:\\.cmd)?|(?:\\.[/\\\\])?mvnw(?:\\.cmd)?)(?:[ \\t]+(?:-o|--offline|-q|--quiet))*"
+                    + "[ \\t]+(?:validate|compile|test-compile|test|verify)");
 
     private HostWarnCommandPolicy() {
+    }
+
+    /** 固定参数的 Git 元数据查询。执行端用同一参数列表直接启动 Git。 */
+    public static List<String> gitMetadataQuery(String command) {
+        if (containsShellControlOperator(command)) return List.of();
+        List<String> words = List.of(command.strip().split("[ \\t]+"));
+        if (!words.get(0).equals("git")) return List.of();
+        List<String> args = words.subList(1, words.size());
+        return GIT_METADATA_QUERIES.contains(args) ? args : List.of();
+    }
+
+    /** 只有参数形态明确的本地检查才可由用户批准在任务内重复执行。 */
+    public static boolean canRepeatAfterApproval(String command) {
+        String stripped = command.strip();
+        return REPEATABLE_PROJECT_CHECK.matcher(stripped).matches()
+                || List.of("git status", "git status --short", "git status --porcelain").contains(stripped);
     }
 
     /**
@@ -45,6 +69,7 @@ public final class HostWarnCommandPolicy {
             throw rejected("命令不能为空");
         }
 
+        if (!gitMetadataQuery(command).isEmpty()) return command;
         String executable = executableName(tokens.get(0));
         if ("git".equals(executable)) {
             if (tokens.size() < 2

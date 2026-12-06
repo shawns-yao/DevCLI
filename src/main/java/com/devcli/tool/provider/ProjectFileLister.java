@@ -1,5 +1,7 @@
 package com.devcli.tool.provider;
 
+import com.devcli.tool.command.GitExecutable;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
@@ -9,7 +11,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -84,7 +85,7 @@ public final class ProjectFileLister {
         try {
             stdout = Files.createTempFile("devcli-grep-files-", ".out");
             stderr = Files.createTempFile("devcli-grep-files-", ".err");
-            process = new ProcessBuilder("git", "-C", root.toString(),
+            process = new ProcessBuilder(GitExecutable.find(root), "-C", root.toString(),
                     "ls-files", "-z", "--cached", "--others", "--exclude-standard")
                     .redirectOutput(stdout.toFile())
                     .redirectError(stderr.toFile())
