@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -53,16 +54,30 @@ final class ConversationReplay {
 
     static List<String> userInputs(List<RuntimeEvent> events) {
         List<String> inputs = new ArrayList<>();
-        for (var event : events) {
-            if (event.type().equals("turn.started")) {
-                inputs.add(data(event).path("input").asText());
-            } else if (event.type().equals("model.message")) {
-                JsonNode message = data(event).path("message");
-                if (List.of("STEERING", "FOLLOW_UP").contains(message.path("source").asText())) {
-                    inputs.add(message.path("content").asText());
+        var enteredTurns = new HashSet<String>();
+        // Runtime 在装载会话之前记录 turn.started。首次进入 Agent 时才记录本轮意图。
+        for (int i = events.size() - 1; i >= 0; i--) {
+            var event = events.get(i);
+            switch (event.type()) {
+                case "turn.completed", "turn.failed" -> enteredTurns.add(data(event).path("turn_id").asText());
+                case "turn.started" -> {
+                    JsonNode payload = data(event);
+                    String id = payload.path("turn_id").asText();
+                    if (id.isBlank() || enteredTurns.remove(id)) inputs.add(payload.path("input").asText());
                 }
+                case "model.message" -> {
+                    JsonNode payload = data(event);
+                    JsonNode message = payload.path("message");
+                    switch (message.path("source").asText()) {
+                        case "USER" -> enteredTurns.add(payload.path("turn_id").asText());
+                        case "STEERING", "FOLLOW_UP" -> inputs.add(message.path("content").asText());
+                        default -> { }
+                    }
+                }
+                default -> { }
             }
         }
+        Collections.reverse(inputs);
         return List.copyOf(inputs);
     }
 
