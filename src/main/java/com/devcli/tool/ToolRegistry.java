@@ -568,7 +568,9 @@ public class ToolRegistry implements AutoCloseable, ToolProvider.ToolContext {
 
     /** 所有入口共用审批阶段；基础注册表没有主机审批通道。 */
     protected ToolOutput reviewToolApproval(ToolExecutionPipeline.Context context, ToolExecutionPipeline.Chain chain) {
-        if (toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost()) {
+        if (toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost()
+                && context.attribute(com.devcli.tool.command.GitReadOnlyCommand.PLAN_ATTRIBUTE,
+                        com.devcli.tool.command.GitReadOnlyCommand.class) == null) {
             return ToolOutput.rejected(ToolErrorCode.HITL_REJECTED, "主机命令没有审批处理器，未启动进程");
         }
         return chain.proceed(context);

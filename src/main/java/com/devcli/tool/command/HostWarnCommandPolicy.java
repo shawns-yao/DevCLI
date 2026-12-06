@@ -40,8 +40,7 @@ public final class HostWarnCommandPolicy {
     /** 只有参数形态明确的本地检查才可由用户批准在任务内重复执行。 */
     public static boolean canRepeatAfterApproval(String command) {
         String stripped = command.strip();
-        return REPEATABLE_PROJECT_CHECK.matcher(stripped).matches()
-                || List.of("git status", "git status --short", "git status --porcelain").contains(stripped);
+        return REPEATABLE_PROJECT_CHECK.matcher(stripped).matches();
     }
 
     /**

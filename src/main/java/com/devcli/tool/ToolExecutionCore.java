@@ -1,6 +1,9 @@
 package com.devcli.tool;
 
 import com.devcli.tool.command.CommandExecutionService;
+import com.devcli.tool.command.DefaultCommandExecutionService;
+import com.devcli.tool.command.GitReadOnlyCommand;
+import com.devcli.tool.provider.GitQueryToolProvider;
 import java.nio.file.Path;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -131,6 +134,20 @@ final class ToolExecutionCore {
                 registry.parsedArgumentsOf(context).path("cwd").asText(".")))) {
             return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED, "审批期间命令工作目录已改变，请重新确认");
         }
+        var gitPlan = context.attribute(GitReadOnlyCommand.PLAN_ATTRIBUTE, GitReadOnlyCommand.class);
+        if (gitPlan != null) {
+            var args = registry.parsedArgumentsOf(context);
+            var cwd = registry.resolveSafePath(args.path("cwd").asText("."));
+            var execution = commandDeadline(context.executionContext(), commandTimeout(args));
+            ToolOutput result = reviewToolResult(GitQueryToolProvider.NAME,
+                    gitPlan.execute(registry.resolveSafePath("."), cwd, execution));
+            return switch (result.status()) {
+                case SUCCESS -> CommandExecutionService.Result.completed(0, "[Git 只读查询]\n" + result.text()).toToolOutput();
+                case TIMEOUT -> CommandExecutionService.Result.timedOut(result.text()).toToolOutput();
+                case CANCELLED -> CommandExecutionService.Result.cancelled(result.text()).toToolOutput();
+                default -> result;
+            };
+        }
         var deletion = context.attribute(com.devcli.tool.provider.DeleteFilesTool.PLAN_ATTRIBUTE,
                 com.devcli.tool.provider.DeleteFilesTool.Plan.class);
         if (deletion != null) {
@@ -163,7 +180,7 @@ final class ToolExecutionCore {
                 argMap.put(entry.getKey(), entry.getValue().isTextual()
                         ? entry.getValue().asText() : entry.getValue().toString()));
         ToolOutput output = tool.executor().executeOutput(argMap, context.executionContext());
-        if (output != null && java.util.Set.of("grep_code", "search_code", "read_tool_result")
+        if (output != null && java.util.Set.of("grep_code", "search_code", "read_tool_result", GitQueryToolProvider.NAME)
                 .contains(context.name())) {
             return reviewToolResult(context.name(), output);
         }
@@ -302,10 +319,7 @@ final class ToolExecutionCore {
         ToolAccessScope scope = registry.currentToolAccessScope();
         boolean sandboxRequired = scope == ToolAccessScope.ISOLATED_PROJECT;
         CommandExecutionService service = registry.executionEnvironment.commands();
-        ToolExecutionContext timed = new ToolExecutionContext(executionContext.invocationId(),
-                executionContext.cancellationToken(), executionContext.startedAtNanos(),
-                Math.min(executionContext.deadlineNanos(), executionContext.startedAtNanos()
-                        + TimeUnit.SECONDS.toNanos(timeoutSeconds)));
+        ToolExecutionContext timed = commandDeadline(executionContext, timeoutSeconds);
         CommandExecutionService.Request request = new CommandExecutionService.Request(
                 command, Path.of(registry.projectPath), timeoutSeconds, sandboxRequired, timed, Path.of(cwd));
         if (request.executionContext().isCancelled()) {
@@ -317,15 +331,38 @@ final class ToolExecutionCore {
         return service.execute(request).toToolOutput();
     }
 
+    private static ToolExecutionContext commandDeadline(ToolExecutionContext execution, long timeoutSeconds) {
+        return new ToolExecutionContext(execution.invocationId(), execution.cancellationToken(),
+                execution.startedAtNanos(), Math.min(execution.deadlineNanos(),
+                execution.startedAtNanos() + TimeUnit.SECONDS.toNanos(timeoutSeconds)));
+    }
+
+    private long commandTimeout(JsonNode args) {
+        return args.path("timeout").asLong(registry.commandTimeoutSeconds);
+    }
+
     ToolOutput validateCommandRequest(ToolExecutionPipeline.Context context) {
         if (registry.toolEffect(context.name()) != ToolEffect.HOST_PROCESS) return null;
-        JsonNode args = parseValidatedArguments(context.argumentsJson());
-        long timeout = args.has("timeout") ? args.path("timeout").asLong() : registry.commandTimeoutSeconds;
+        JsonNode args = registry.parsedArgumentsOf(context);
+        long timeout = commandTimeout(args);
         try {
-            registry.executionEnvironment.commands().validateRequest(new CommandExecutionService.Request(
-                    args.path("command").asText(), Path.of(registry.projectPath), timeout,
-                    registry.currentToolAccessScope() == ToolAccessScope.ISOLATED_PROJECT, context.executionContext(),
-                    Path.of(args.path("cwd").asText("."))));
+            ToolAccessScope scope = registry.currentToolAccessScope();
+            var service = registry.executionEnvironment.commands();
+            var request = new CommandExecutionService.Request(args.path("command").asText(),
+                    Path.of(registry.projectPath), timeout, scope == ToolAccessScope.ISOLATED_PROJECT,
+                    context.executionContext(), Path.of(args.path("cwd").asText(".")));
+            service.validateRequest(request);
+            if ("execute_command".equals(context.name()) && scope == ToolAccessScope.FULL
+                    && service instanceof DefaultCommandExecutionService
+                    && registry.catalog.builtInSemanticToolNames.contains(context.name())
+                    && registry.catalog.builtInSemanticToolNames.contains(GitQueryToolProvider.NAME)) {
+                var plan = GitReadOnlyCommand.parse(request.command());
+                if (plan != null) {
+                    ToolOutput denied = registry.validateSkillToolAllowed(GitQueryToolProvider.NAME);
+                    if (denied != null) return denied;
+                    context.putAttribute(GitReadOnlyCommand.PLAN_ATTRIBUTE, plan);
+                }
+            }
             return null;
         } catch (PolicyException denied) {
             return ToolOutput.rejected(ToolErrorCode.POLICY_DENIED, denied.getMessage());

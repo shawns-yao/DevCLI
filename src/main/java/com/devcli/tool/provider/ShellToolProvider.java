@@ -16,7 +16,8 @@ public final class ShellToolProvider implements ToolProvider {
                         + "仅显式配置 HOST_RESTRICTED（兼容 HOST_WARN）时在主机执行；"
                         + "命令白名单不隔离项目构建代码，仅适用于可信项目。"
                         + "普通主 Agent 命令走主机；可信项目中窄 allow 规则直接放行，auto 对未决命令分类，未信任项目逐次确认。"
-                        + "查询 Git 状态和最近提交使用 git_query，不必拼接 Shell 命令。",
+                        + "查询 Git 状态和最近提交优先使用 git_query。仅由支持的 git status、"
+                        + "带条数的 git log --oneline 和固定分隔符组成的查询会返回结构化 Git 结果。",
                 context.createToolParameters(
                         new ToolParameter("command", "string", "要执行的命令", true),
                         new ToolParameter("timeout", "integer", "超时秒数，1-86400；可覆盖默认命令和批次期限，不改变父任务取消", false),

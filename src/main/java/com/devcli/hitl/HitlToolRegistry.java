@@ -13,6 +13,7 @@ import com.devcli.tool.ResourceLeaseMaintenance;
 import com.devcli.tool.ToolOutput;
 import com.devcli.tool.ToolRegistry;
 import com.devcli.tool.command.DefaultCommandExecutionService;
+import com.devcli.tool.command.GitReadOnlyCommand;
 import com.devcli.tool.command.HostWarnCommandPolicy;
 import com.devcli.tool.provider.DeleteFilesTool;
 import com.devcli.tool.provider.GitQueryToolProvider;
@@ -212,23 +213,27 @@ public class HitlToolRegistry extends ToolRegistry {
         boolean approvalRequired = requiresApproval(name);
         boolean commandTool = toolEffect(name) == ToolEffect.HOST_PROCESS;
         boolean host = commandTool && commandExecutesOnHost();
-        String command = commandTool ? parsedArgumentsOf(context).path("command").asText() : "";
+        var args = parsedArgumentsOf(context);
+        var gitPlan = context.attribute(GitReadOnlyCommand.PLAN_ATTRIBUTE, GitReadOnlyCommand.class);
+        String command = commandTool ? args.path("command").asText() : "";
         if (host) context.putAttribute("approval.project", getProjectPath());
-        ApprovalGate.Result gate = ApprovalGate.decide(name, parsedArgumentsOf(context), currentTaskGrant(), approvalPathScope);
+        ApprovalGate.Result gate = ApprovalGate.decide(name, args, currentTaskGrant(), approvalPathScope);
         if (gate.decision() == ApprovalGate.Decision.DENY) return denyPolicy(context, gate.reason());
 
         PermissionRuleSet activeRules = effectiveRules();
         // 主机规则始终要求明确的命令范围；auto 的其他命令同样丢弃过宽 allow。
         PermissionEvaluator.Result rules = PermissionEvaluator.evaluate(name,
-                ApprovalGate.resourceValues(name, parsedArgumentsOf(context), approvalPathScope), activeRules,
+                ApprovalGate.resourceValues(name, args, approvalPathScope), activeRules,
                 host || currentPermissionMode() == PermissionMode.AUTO);
         if (rules.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return denyPolicy(context, rules.reason());
         if (GitQueryToolProvider.NAME.equals(name)) {
-            var shellRules = PermissionEvaluator.evaluate("execute_command",
-                    java.util.List.of(GitQueryToolProvider.equivalentShellQueries(parsedArgumentsOf(context))), activeRules, true);
-            if (shellRules.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return denyPolicy(context, shellRules.reason());
-            if (shellRules.outcome() == PermissionEvaluator.Outcome.SOFT_DENY) rules = shellRules;
+            rules = restrictRules(rules, "execute_command", java.util.List.of(
+                    GitQueryToolProvider.equivalentShellQueries(args)), activeRules);
+        } else if (gitPlan != null) {
+            rules = restrictRules(rules, "execute_command", java.util.List.of(gitPlan.ruleAliases()), activeRules);
+            rules = restrictRules(rules, GitQueryToolProvider.NAME, java.util.List.of(), activeRules);
         }
+        if (rules.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return denyPolicy(context, rules.reason());
 
         if (mcpDefinitionNeedsApproval(context)) {
             return askOrDeny(context, chain, "MCP 描述、schema 或 annotations 已变化，必须重新单次确认。\n"
@@ -253,6 +258,11 @@ public class HitlToolRegistry extends ToolRegistry {
         }
         if (mcpToolRequiresPerCallApproval(name)) return askOrDeny(context, chain, mcpToolApprovalNotice(name));
         if (rules.outcome() == PermissionEvaluator.Outcome.SOFT_DENY) return askOrDeny(context, chain, rules.reason());
+        if (gitPlan != null) {
+            context.putAttribute(PIPELINE_APPROVAL_SOURCE, "git_read_query");
+            hitlHandler.onTaskGrantAllow(name, "已使用工作区内只读 Git 查询");
+            return chain.proceed(context);
+        }
         if (host && !trustedProject()) {
             return askOrDeny(context, chain, "当前项目尚未信任，主机命令仅允许本次确认。构建脚本可能执行任意主机代码。");
         }
@@ -299,6 +309,14 @@ public class HitlToolRegistry extends ToolRegistry {
             return chain.proceed(context);
         }
         return askOrClassify(context, chain, host ? gate.reason() : null, taskCommand);
+    }
+
+    private static PermissionEvaluator.Result restrictRules(PermissionEvaluator.Result current, String name,
+                                                             java.util.List<String> values, PermissionRuleSet rules) {
+        if (current.outcome() == PermissionEvaluator.Outcome.HARD_DENY) return current;
+        var related = PermissionEvaluator.evaluate(name, values, rules, true);
+        return related.outcome() == PermissionEvaluator.Outcome.HARD_DENY
+                || related.outcome() == PermissionEvaluator.Outcome.SOFT_DENY ? related : current;
     }
 
     private SwitchableHitlHandler.TaskCommand repeatableTaskCommand(ToolExecutionPipeline.Context context,
@@ -487,7 +505,8 @@ public class HitlToolRegistry extends ToolRegistry {
         boolean definitionReview = mcpDefinitionNeedsApproval(context);
         if (definitionReview) request = ApprovalRequest.mcpDefinition(
                 context.name(), originalArguments, approvalId, sensitiveNotice);
-        boolean host = toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost();
+        boolean host = toolEffect(context.name()) == ToolEffect.HOST_PROCESS && commandExecutesOnHost()
+                && context.attribute(GitReadOnlyCommand.PLAN_ATTRIBUTE, GitReadOnlyCommand.class) == null;
         if (host) {
             String rule = trustedProject() && suggestCommandPrefix
                     ? com.devcli.policy.CommandPermissionRules.suggestedRule(parsedArgumentsOf(context).path("command").asText()) : null;
